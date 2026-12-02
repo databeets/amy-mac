@@ -10,7 +10,7 @@ enum AmyResources {
 
         let fileName = "\(name).\(ext)"
         let executableDir = Bundle.main.executableURL?.deletingLastPathComponent()
-        let candidates: [URL] = [
+        var candidates: [URL] = [
             executableDir?
                 .deletingLastPathComponent()
                 .appendingPathComponent("Resources", isDirectory: true)
@@ -21,13 +21,18 @@ enum AmyResources {
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
                 .appendingPathComponent("Resources", isDirectory: true)
                 .appendingPathComponent(fileName),
-            URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .appendingPathComponent("Resources", isDirectory: true)
-                .appendingPathComponent(fileName),
         ].compactMap { $0 }
+
+        #if DEBUG
+            candidates.append(
+                URL(fileURLWithPath: #filePath)
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("Resources", isDirectory: true)
+                    .appendingPathComponent(fileName)
+            )
+        #endif
 
         for candidate in candidates where FileManager.default.isReadableFile(atPath: candidate.path) {
             return candidate

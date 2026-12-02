@@ -3,23 +3,65 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+repo_root="$(pwd -P)"
+repo_logical="$(pwd -L)"
 
-extra_flags=""
+set -- -c release -Xswiftc -warnings-as-errors
 if [ ! -w "${HOME:-/nonexistent}/Library" ]; then
     export TMPDIR="${TMPDIR:-/tmp}"
     export CLANG_MODULE_CACHE_PATH="/tmp/amy-clang-module-cache"
     export SWIFT_MODULE_CACHE_PATH="/tmp/amy-swift-module-cache"
-    extra_flags="--disable-sandbox"
+    set -- "$@" --disable-sandbox -Xswiftc -module-cache-path -Xswiftc /tmp/amy-swift-module-cache
 fi
 
-echo "== Building Amy (Release)"
-if [ -n "$extra_flags" ]; then
-    swift build -c release $extra_flags -Xswiftc -warnings-as-errors -Xswiftc -module-cache-path -Xswiftc /tmp/amy-swift-module-cache
-    bin_dir="$(swift build -c release $extra_flags --show-bin-path -Xswiftc -module-cache-path -Xswiftc /tmp/amy-swift-module-cache)"
-else
-    swift build -c release -Xswiftc -warnings-as-errors
-    bin_dir="$(swift build -c release --show-bin-path)"
+# Remap workspace and home paths in debug/file metadata so release builds never leak local paths.
+# Swift uses first-match-wins for prefix maps; Clang uses last-match-wins.
+swift_maps="$repo_root=/src"
+clang_maps=""
+if [ "$repo_logical" != "$repo_root" ]; then
+    swift_maps="$swift_maps
+$repo_logical=/src"
 fi
+if [ -n "${HOME:-}" ] && [ "$HOME" != "$repo_root" ]; then
+    home_real="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
+    swift_maps="$swift_maps
+$home_real=/home"
+    clang_maps="$home_real=/home"
+    if [ "$home_real" != "$HOME" ]; then
+        swift_maps="$swift_maps
+$HOME=/home"
+        clang_maps="$HOME=/home
+$clang_maps"
+    fi
+fi
+if [ "$repo_logical" != "$repo_root" ]; then
+    clang_maps="${clang_maps:+$clang_maps
+}$repo_logical=/src"
+fi
+clang_maps="${clang_maps:+$clang_maps
+}$repo_root=/src"
+
+old_ifs="$IFS"
+IFS='
+'
+set -f
+for map in $swift_maps; do
+    set -- "$@" \
+        -Xswiftc -file-prefix-map -Xswiftc "$map" \
+        -Xswiftc -debug-prefix-map -Xswiftc "$map" \
+        -Xswiftc -coverage-prefix-map -Xswiftc "$map"
+done
+for map in $clang_maps; do
+    set -- "$@" \
+        -Xcc "-ffile-prefix-map=$map" \
+        -Xcc "-fdebug-prefix-map=$map"
+done
+set +f
+IFS="$old_ifs"
+
+echo "== Building Amy (Release)"
+swift build "$@"
+bin_dir="$(swift build "$@" --show-bin-path)"
 
 binary="$bin_dir/Amy"
 if [ ! -x "$binary" ]; then
@@ -37,6 +79,9 @@ mkdir -p "$macos_dir" "$resources_dir"
 
 cp "$binary" "$macos_dir/Amy"
 chmod +x "$macos_dir/Amy"
+if command -v strip >/dev/null 2>&1; then
+    strip -x "$macos_dir/Amy"
+fi
 printf 'APPL????' > "$contents_dir/PkgInfo"
 
 cp "Resources/Amy-light.icns" "$resources_dir/AppIcon.icns"
