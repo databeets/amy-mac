@@ -32,15 +32,19 @@ public final class URLSessionHTTPTransport: HTTPTransport {
     private let requestSession: URLSession
     private let streamSession: URLSession
 
-    public init(requestTimeout: TimeInterval = 15, streamIdleTimeout: TimeInterval = 86_400) {
+    public init(
+        requestTimeout: TimeInterval = 15,
+        streamIdleTimeout: TimeInterval = 86_400,
+        protocolClasses: [AnyClass]? = nil
+    ) {
         let redirectRefuser = RedirectRefuser()
         self.requestSession = URLSession(
-            configuration: Self.ephemeralConfiguration(timeout: requestTimeout),
+            configuration: Self.ephemeralConfiguration(timeout: requestTimeout, protocolClasses: protocolClasses),
             delegate: redirectRefuser,
             delegateQueue: nil
         )
         self.streamSession = URLSession(
-            configuration: Self.ephemeralConfiguration(timeout: streamIdleTimeout),
+            configuration: Self.ephemeralConfiguration(timeout: streamIdleTimeout, protocolClasses: protocolClasses),
             delegate: redirectRefuser,
             delegateQueue: nil
         )
@@ -51,7 +55,10 @@ public final class URLSessionHTTPTransport: HTTPTransport {
         streamSession.invalidateAndCancel()
     }
 
-    private static func ephemeralConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+    private static func ephemeralConfiguration(
+        timeout: TimeInterval,
+        protocolClasses: [AnyClass]? = nil
+    ) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = 7 * 86_400
@@ -62,6 +69,9 @@ public final class URLSessionHTTPTransport: HTTPTransport {
         config.httpCookieAcceptPolicy = .never
         config.urlCredentialStorage = nil
         config.waitsForConnectivity = false
+        if let protocolClasses {
+            config.protocolClasses = protocolClasses
+        }
         return config
     }
 
@@ -693,6 +703,7 @@ public struct CreateCardRequest: Codable, Equatable, Sendable {
     public var body: String?
     public var type: String?
     public var lane: String?
+    public var urgency: Int?
     public var source: String?
     public var externalRef: String?
     public var startDate: String?
@@ -705,6 +716,7 @@ public struct CreateCardRequest: Codable, Equatable, Sendable {
         case body
         case type
         case lane
+        case urgency
         case source
         case externalRef = "external_ref"
         case startDate = "start_date"
@@ -718,6 +730,7 @@ public struct CreateCardRequest: Codable, Equatable, Sendable {
         body: String? = nil,
         type: String? = nil,
         lane: String? = nil,
+        urgency: Int? = nil,
         source: String? = nil,
         externalRef: String? = nil,
         startDate: String? = nil,
@@ -729,6 +742,7 @@ public struct CreateCardRequest: Codable, Equatable, Sendable {
         self.body = body
         self.type = type
         self.lane = lane
+        self.urgency = urgency
         self.source = source
         self.externalRef = externalRef
         self.startDate = startDate
@@ -743,6 +757,7 @@ public struct CreateCardRequest: Codable, Equatable, Sendable {
         try container.encodeIfPresent(Self.nonEmpty(body), forKey: .body)
         try container.encodeIfPresent(Self.nonEmpty(type), forKey: .type)
         // Kaban's POST /cards uses extra="forbid" and rejects "lane"; KabanClient.createCard moves afterward when specified.
+        try container.encodeIfPresent(urgency, forKey: .urgency)
         try container.encodeIfPresent(Self.nonEmpty(source), forKey: .source)
         try container.encodeIfPresent(Self.nonEmpty(externalRef), forKey: .externalRef)
         try container.encodeIfPresent(Self.nonEmpty(startDate), forKey: .startDate)
@@ -754,6 +769,55 @@ public struct CreateCardRequest: Codable, Equatable, Sendable {
     private static func nonEmpty(_ value: String?) -> String? {
         guard let value, !value.isEmpty else { return nil }
         return value
+    }
+}
+
+public struct UpdateCardRequest: Codable, Equatable, Sendable {
+    public var revision: Int
+    public var title: String?
+    public var body: String?
+    public var urgency: Int?
+    public var source: String?
+    public var externalRef: String?
+    public var actor: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case revision
+        case title
+        case body
+        case urgency
+        case source
+        case externalRef = "external_ref"
+        case actor
+    }
+
+    public init(
+        revision: Int,
+        title: String? = nil,
+        body: String? = nil,
+        urgency: Int? = nil,
+        source: String? = nil,
+        externalRef: String? = nil,
+        actor: String? = nil
+    ) {
+        self.revision = revision
+        self.title = title
+        self.body = body
+        self.urgency = urgency
+        self.source = source
+        self.externalRef = externalRef
+        self.actor = actor
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(revision, forKey: .revision)
+        try container.encodeIfPresent(title.flatMap { $0.isEmpty ? nil : $0 }, forKey: .title)
+        try container.encodeIfPresent(body, forKey: .body)
+        try container.encodeIfPresent(urgency, forKey: .urgency)
+        try container.encodeIfPresent(source.flatMap { $0.isEmpty ? nil : $0 }, forKey: .source)
+        try container.encodeIfPresent(externalRef.flatMap { $0.isEmpty ? nil : $0 }, forKey: .externalRef)
+        try container.encodeIfPresent(actor.flatMap { $0.isEmpty ? nil : $0 }, forKey: .actor)
     }
 }
 
@@ -1069,12 +1133,22 @@ public final class KabanClient: @unchecked Sendable {
         return try decode([CardSummary].self, from: data)
     }
 
+    public func fetchCard(board: String, cardId: String) async throws -> CardSummary {
+        let safeBoard = try validatedSegment(board)
+        let safeCardId = try validatedSegment(cardId)
+        let request = try makeRequest(
+            path: "/api/v1/boards/\(safeBoard)/cards/\(safeCardId)",
+            method: "GET"
+        )
+        let (head, data) = try await transport.data(for: request)
+        try validateStatus(head, data: data)
+        return try decodeCard(from: data)
+    }
+
     public func createCard(board: String, request cardRequest: CreateCardRequest) async throws -> CardSummary {
         let safeBoard = try validatedSegment(board)
         var payload = cardRequest
-        if payload.actor == nil && currentToken() == nil {
-            payload.actor = defaultActor
-        }
+        payload.actor = resolvedActor(explicit: cardRequest.actor)
         let bodyData = try encoder.encode(payload)
         let request = try makeRequest(
             path: "/api/v1/boards/\(safeBoard)/cards",
@@ -1100,6 +1174,27 @@ public final class KabanClient: @unchecked Sendable {
     }
 
     @discardableResult
+    public func updateCard(
+        board: String,
+        cardId: String,
+        request editRequest: UpdateCardRequest
+    ) async throws -> CardSummary {
+        let safeBoard = try validatedSegment(board)
+        let safeCardId = try validatedSegment(cardId)
+        var payload = editRequest
+        payload.actor = resolvedActor(explicit: editRequest.actor)
+        let bodyData = try encoder.encode(payload)
+        let request = try makeRequest(
+            path: "/api/v1/boards/\(safeBoard)/cards/\(safeCardId)",
+            method: "PATCH",
+            body: bodyData
+        )
+        let (head, data) = try await transport.data(for: request)
+        try validateStatus(head, data: data)
+        return try decodeCard(from: data)
+    }
+
+    @discardableResult
     public func moveCard(
         board: String,
         cardId: String,
@@ -1108,17 +1203,7 @@ public final class KabanClient: @unchecked Sendable {
     ) async throws -> CardSummary {
         let safeBoard = try validatedSegment(board)
         let safeCardId = try validatedSegment(cardId)
-        let explicitActor = actor?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedActor: String?
-        if let explicitActor, !explicitActor.isEmpty {
-            resolvedActor = explicitActor
-        } else if currentToken() == nil {
-            let fallback = defaultActor.trimmingCharacters(in: .whitespacesAndNewlines)
-            resolvedActor = fallback.isEmpty ? AmySettings.defaultActorName : fallback
-        } else {
-            resolvedActor = nil
-        }
-        let payload = MoveCardPayload(lane: lane, actor: resolvedActor)
+        let payload = MoveCardPayload(lane: lane, actor: resolvedActor(explicit: actor))
         let bodyData = try encoder.encode(payload)
         let request = try makeRequest(
             path: "/api/v1/boards/\(safeBoard)/cards/\(safeCardId)/move",
@@ -1128,6 +1213,18 @@ public final class KabanClient: @unchecked Sendable {
         let (head, data) = try await transport.data(for: request)
         try validateStatus(head, data: data)
         return try decodeCard(from: data)
+    }
+
+    private func resolvedActor(explicit: String?) -> String? {
+        let trimmed = explicit?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            return trimmed
+        }
+        if currentToken() == nil {
+            let fallback = defaultActor.trimmingCharacters(in: .whitespacesAndNewlines)
+            return fallback.isEmpty ? AmySettings.defaultActorName : fallback
+        }
+        return nil
     }
 
     private func decodeCard(from data: Data) throws -> CardSummary {

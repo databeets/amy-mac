@@ -13,6 +13,12 @@ import Testing
         #expect(settings.externalQACommand.isEmpty)
         #expect(!settings.isExternalQAConfigured)
         #expect(settings.defaultCaptureBoard == "amy")
+        #expect(settings.personalBoard == "personal")
+        #expect(settings.normalizedPersonalBoard == "personal")
+        #expect(settings.docFetchCommand.isEmpty)
+        #expect(!settings.isDocFetchConfigured)
+        #expect(settings.enableNotifications)
+        #expect(settings.useAIForCapture)
         #expect(settings.pollIntervalSeconds == 30)
 
         let fakeHome = "/tmp/amy-home-\(UUID().uuidString)"
@@ -58,10 +64,12 @@ import Testing
         let settingsFile = tempDir.appendingPathComponent("settings.json")
         let tokenStore = InMemoryTokenStore()
         let agentTokenStore = InMemoryTokenStore()
+        let slackTokenStore = InMemoryTokenStore()
         let store = AmySettingsStore(
             fileURL: settingsFile,
             tokenStore: tokenStore,
-            agentTokenStore: agentTokenStore
+            agentTokenStore: agentTokenStore,
+            slackTokenStore: slackTokenStore
         )
 
         var updated = AmySettings(
@@ -73,6 +81,10 @@ import Testing
             customCommandTemplate: "echo {prompt}",
             externalQACommand: "",
             defaultCaptureBoard: "projects",
+            personalBoard: "todo",
+            docFetchCommand: "gdoc-md {url}",
+            enableNotifications: false,
+            useAIForCapture: false,
             pollIntervalSeconds: 2
         )
         try store.save(updated)
@@ -81,6 +93,11 @@ import Testing
         #expect(reloaded.normalizedKabanBaseURL == "http://127.0.0.1:4199")
         #expect(reloaded.defaultHarness == .opencode)
         #expect(reloaded.defaultCaptureBoard == "projects")
+        #expect(reloaded.normalizedPersonalBoard == "todo")
+        #expect(reloaded.docFetchCommand == "gdoc-md {url}")
+        #expect(reloaded.isDocFetchConfigured)
+        #expect(!reloaded.enableNotifications)
+        #expect(!reloaded.useAIForCapture)
         #expect(reloaded.pollIntervalSeconds == 5) // clamped minimum
 
         // Env fallback when Keychain is empty
@@ -108,15 +125,28 @@ import Testing
         try store.saveAgentToken(nil)
         #expect(store.resolveAgentToken(environment: ["KABAN_TOKEN": "env-secret-123"]) == nil)
 
-        // Settings description and persisted JSON must never contain owner or agent tokens
+        // Slack read-only token uses Keychain slack-token -> SLACK_TOKEN -> SLACK_USER_TOKEN
+        #expect(KeychainTokenStore.slackAccount == "slack-token")
+        #expect(store.resolveSlackToken(environment: ["SLACK_USER_TOKEN": "xoxp-user-1"]) == "xoxp-user-1")
+        #expect(
+            store.resolveSlackToken(
+                environment: ["SLACK_TOKEN": "xoxb-bot-2", "SLACK_USER_TOKEN": "xoxp-user-1"]
+            ) == "xoxb-bot-2"
+        )
+        try store.saveSlackToken("xoxp-keychain-slack")
+        #expect(store.resolveSlackToken(environment: ["SLACK_TOKEN": "xoxb-bot-2"]) == "xoxp-keychain-slack")
+
+        // Settings description and persisted JSON must never contain owner, agent, or Slack tokens
         updated.externalQACommand = "kb-cli --ask"
         let text = updated.description
         #expect(!text.contains("keychain-secret-456"))
         #expect(!text.contains("env-secret-123"))
         #expect(!text.contains("agent-keychain-999"))
+        #expect(!text.contains("xoxp-keychain-slack"))
         let savedJSON = try String(contentsOf: settingsFile, encoding: .utf8)
         #expect(!savedJSON.contains("keychain-secret-456"))
         #expect(!savedJSON.contains("agent-keychain-999"))
+        #expect(!savedJSON.contains("xoxp-keychain-slack"))
     }
 
     @Test func resilientDecodingFromPartialJSON() throws {

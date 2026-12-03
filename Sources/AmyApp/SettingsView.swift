@@ -10,6 +10,8 @@ struct SettingsView: View {
     @State private var tokenEdited: Bool = false
     @State private var agentTokenInput: String = ""
     @State private var agentTokenEdited: Bool = false
+    @State private var slackTokenInput: String = ""
+    @State private var slackTokenEdited: Bool = false
     @State private var connectionResult: ConnectionCheckResult?
     @State private var isTestingConnection = false
 
@@ -25,6 +27,11 @@ struct SettingsView: View {
                     Label("Connection", systemImage: "network")
                 }
 
+            captureTab
+                .tabItem {
+                    Label("Capture", systemImage: "bolt.circle")
+                }
+
             workspaceTab
                 .tabItem {
                     Label("Workspace", systemImage: "folder")
@@ -36,13 +43,15 @@ struct SettingsView: View {
                 }
         }
         .padding(16)
-        .frame(width: 560, height: 500)
+        .frame(width: 560, height: 520)
         .onAppear {
             draft = model.settings
             tokenInput = ""
             tokenEdited = false
             agentTokenInput = ""
             agentTokenEdited = false
+            slackTokenInput = ""
+            slackTokenEdited = false
             connectionResult = nil
         }
     }
@@ -150,6 +159,68 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
+    private var captureTab: some View {
+        Form {
+            Section("Personal Capture & Parked Inbox") {
+                TextField("Personal Board", text: $draft.personalBoard)
+                    .textFieldStyle(.roundedBorder)
+
+                Toggle("Enable native macOS notifications", isOn: $draft.enableNotifications)
+
+                Toggle("Use AI harness (amy-capture) to refine title & summary", isOn: $draft.useAIForCapture)
+                Text("When disabled or offline, capture reliably lands cards using deterministic fallback summaries.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Read-Only Slack Token (macOS Keychain)") {
+                SecureField(
+                    model.hasSavedSlackToken
+                        ? "Slack token saved in Keychain / SLACK_TOKEN (enter to replace)"
+                        : "Optional read-only Slack token (xoxp-/xoxb-)",
+                    text: Binding(
+                        get: { slackTokenInput },
+                        set: {
+                            slackTokenInput = $0
+                            slackTokenEdited = true
+                        }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+
+                Text("Used strictly read-only for conversations.replies, conversations.history, and users.info. Never passed to spawned AI harnesses.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    if model.hasSavedSlackToken {
+                        Button("Clear Slack Token") {
+                            slackTokenInput = ""
+                            slackTokenEdited = false
+                            model.clearStoredSlackToken()
+                        }
+                    }
+                    Spacer()
+                }
+            }
+
+            Section("Optional Linked Document Fetch Command") {
+                TextField("Doc fetch CLI command (blank by default)", text: $draft.docFetchCommand)
+                    .textFieldStyle(.roundedBorder)
+
+                Text("Optional command to fetch Markdown from linked docs (e.g. Google Docs). Supports {url}, $AMY_DOC_URL, or stdin.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    saveButton
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
     private var workspaceTab: some View {
         Form {
             Section("Org Brain & Skills") {
@@ -236,11 +307,19 @@ struct SettingsView: View {
         Button("Save Settings") {
             let updatedToken = tokenEdited ? tokenInput : nil
             let updatedAgentToken = agentTokenEdited ? agentTokenInput : nil
-            model.saveSettings(draft, newToken: updatedToken, newAgentToken: updatedAgentToken)
+            let updatedSlackToken = slackTokenEdited ? slackTokenInput : nil
+            model.saveSettings(
+                draft,
+                newToken: updatedToken,
+                newAgentToken: updatedAgentToken,
+                newSlackToken: updatedSlackToken
+            )
             tokenInput = ""
             tokenEdited = false
             agentTokenInput = ""
             agentTokenEdited = false
+            slackTokenInput = ""
+            slackTokenEdited = false
         }
         .buttonStyle(.borderedProminent)
     }

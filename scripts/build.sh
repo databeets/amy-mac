@@ -116,6 +116,19 @@ cat > "$contents_dir/Info.plist" <<'PLIST'
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
   <string>0.1.0</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>xyz.databeets.amy.mac</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>amy</string>
+      </array>
+    </dict>
+  </array>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSApplicationCategoryType</key>

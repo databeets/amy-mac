@@ -28,6 +28,7 @@ struct AmyApp: App {
     var body: some Scene {
         Window("Amy — Chief of Staff", id: "main") {
             MainStudioView(model: model)
+                .modifier(AmyURLHandlingModifier(model: model))
         }
         .defaultSize(width: 1000, height: 700)
         .commands {
@@ -45,6 +46,20 @@ struct AmyApp: App {
             }
         }
 
+        Window("Capture to Kaban", id: "capture") {
+            CaptureWindowView(model: model)
+                .modifier(AmyURLHandlingModifier(model: model))
+        }
+        .defaultSize(width: 520, height: 420)
+        .handlesExternalEvents(matching: ["amy://capture"])
+
+        Window("Review Parked Items", id: "parked") {
+            ParkedWalkthroughView(model: model)
+                .modifier(AmyURLHandlingModifier(model: model))
+        }
+        .defaultSize(width: 640, height: 560)
+        .handlesExternalEvents(matching: ["amy://parked"])
+
         Settings {
             SettingsView(model: model)
         }
@@ -55,6 +70,28 @@ struct AmyApp: App {
             AmyMenuBarLabel(model: model)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct AmyURLHandlingModifier: ViewModifier {
+    let model: AmyAppModel
+
+    @Environment(\.openWindow) private var openWindow
+
+    func body(content: Content) -> some View {
+        content
+            .onOpenURL { url in
+                model.handleIncomingURL(url) { windowID in
+                    openWindow(id: windowID)
+                }
+            }
+            .onAppear {
+                NotificationService.shared.routeHandler = { url in
+                    model.handleIncomingURL(url) { windowID in
+                        openWindow(id: windowID)
+                    }
+                }
+            }
     }
 }
 

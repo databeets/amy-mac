@@ -496,7 +496,7 @@ private struct MessageRowView: View {
     }
 }
 
-private struct MarkdownTranscriptBody: View {
+struct MarkdownTranscriptBody: View {
     let text: String
 
     private enum Block: Identifiable {

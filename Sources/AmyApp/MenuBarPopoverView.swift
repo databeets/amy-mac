@@ -30,6 +30,7 @@ struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
             overviewPulseSection
+            captureAndParkedBar
             Divider()
             quickCaptureSection
             Divider()
@@ -130,6 +131,49 @@ struct MenuBarPopoverView: View {
             ) {
                 model.openKabanInBrowser()
             }
+        }
+    }
+
+    private var captureAndParkedBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                openParkedWindow()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "tray.full")
+                        .font(.caption)
+                    Text("Parked (\(model.parkedCount))")
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .foregroundStyle(model.parkedCount > 0 ? Color.teal : Color.secondary)
+                .background(
+                    (model.parkedCount > 0 ? Color.teal.opacity(0.14) : Color.secondary.opacity(0.08)),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Review parked items in \(model.settings.normalizedPersonalBoard)/inbox")
+
+            Button {
+                openClipboardCaptureWindow()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.caption)
+                    Text("Capture Slack Link from Clipboard")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Read clipboard (Slack permalink or text) into Instant Capture window")
         }
     }
 
@@ -354,6 +398,17 @@ struct MenuBarPopoverView: View {
     private func openStudioWindow() {
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "main")
+    }
+
+    private func openParkedWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "parked")
+    }
+
+    private func openClipboardCaptureWindow() {
+        _ = model.prepareCaptureFromClipboard()
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "capture")
     }
 }
 

@@ -12,20 +12,23 @@ struct ConnectionCheckResult: Equatable {
 @Observable
 final class AmyAppModel {
     static let shared = AmyAppModel()
-    static let fallbackBoardKeys = ["amy", "projects", "reviews", "writing", "incidents", "factory"]
+    static let fallbackBoardKeys = ["personal", "amy", "projects", "reviews", "writing", "incidents", "factory"]
 
     let settingsStore: AmySettingsStore
     let sessionStore: SessionStore
     let harnessRunner: HarnessRunner
+    let captureCoordinator: CaptureCoordinator
 
     var settings: AmySettings
     var hasSavedToken: Bool
     var hasSavedAgentToken: Bool
+    var hasSavedSlackToken: Bool
     var sessions: [AmySession] = []
     var selectedSessionID: UUID?
 
     var overview: OverviewSnapshot?
     var boards: [BoardSummary] = []
+    var parkedCards: [CardSummary] = []
     var isConnected: Bool = false
     var lastConnectionError: String?
     var lastUpdatedAt: Date?
@@ -41,10 +44,16 @@ final class AmyAppModel {
     var promoteSheetDraft: SuggestedCardDraft?
     var promoteSheetSessionID: UUID?
 
+    var activeCapturePrefill: CapturePrefill?
+    var activeCaptureRequestID: UUID = UUID()
+    var activeBackgroundCaptureCount: Int = 0
+
     private var monitorTask: Task<Void, Never>?
     private var sseTask: Task<Void, Never>?
     private var activeRunTask: Task<Void, Never>?
     private var refreshInFlight = false
+    private var lastHandledURLString: String?
+    private var lastHandledURLAt: Date = .distantPast
 
     init(
         settingsStore: AmySettingsStore = AmySettingsStore(),
@@ -54,12 +63,17 @@ final class AmyAppModel {
         self.settingsStore = settingsStore
         self.sessionStore = sessionStore
         self.harnessRunner = harnessRunner
+        self.captureCoordinator = CaptureCoordinator(
+            settingsStore: settingsStore,
+            harnessRunner: harnessRunner
+        )
 
         let loadedSettings = settingsStore.load()
         self.settings = loadedSettings
         self.selectedHarness = loadedSettings.defaultHarness
         self.hasSavedToken = settingsStore.resolveToken() != nil
         self.hasSavedAgentToken = settingsStore.resolveAgentToken() != nil
+        self.hasSavedSlackToken = settingsStore.resolveSlackToken() != nil
         self.sessions = sessionStore.loadAll()
         self.selectedSessionID = self.sessions.first?.id
     }
@@ -73,12 +87,16 @@ final class AmyAppModel {
         let fetched = boards.map(\.key)
         var seen = Set<String>()
         var merged: [String] = []
-        for key in [settings.defaultCaptureBoard] + fetched + Self.fallbackBoardKeys where !key.isEmpty {
+        for key in [settings.normalizedPersonalBoard, settings.defaultCaptureBoard] + fetched + Self.fallbackBoardKeys where !key.isEmpty {
             if seen.insert(key).inserted {
                 merged.append(key)
             }
         }
         return merged
+    }
+
+    var parkedCount: Int {
+        parkedCards.count
     }
 
     var needsInputCount: Int {
@@ -115,6 +133,7 @@ final class AmyAppModel {
     // MARK: - Live Overview Polling & SSE
 
     func startMonitoring() {
+        NotificationService.shared.configureIfSupported(enableNotifications: settings.enableNotifications)
         guard monitorTask == nil else { return }
 
         monitorTask = Task { [weak self] in
@@ -173,9 +192,47 @@ final class AmyAppModel {
             self.isConnected = true
             self.lastConnectionError = nil
             self.lastUpdatedAt = Date()
+            await refreshParkedCards(using: client)
         } catch {
             self.isConnected = false
             self.lastConnectionError = error.localizedDescription
+        }
+    }
+
+    func refreshParkedCards(using existingClient: KabanClient? = nil) async {
+        let client = existingClient ?? makeKabanClient()
+        let personalBoard = settings.normalizedPersonalBoard
+        do {
+            let summaries = try await client.fetchCards(board: personalBoard, lane: "inbox")
+            let existingByID = Dictionary(uniqueKeysWithValues: parkedCards.map { ($0.id, $0) })
+            var detailed: [CardSummary] = []
+            for summary in summaries {
+                if let cached = existingByID[summary.id],
+                    cached.revision == summary.revision,
+                    cached.body != nil
+                {
+                    detailed.append(cached)
+                } else if let full = try? await client.fetchCard(board: summary.board, cardId: summary.id) {
+                    detailed.append(full)
+                } else {
+                    detailed.append(summary)
+                }
+            }
+            self.parkedCards = detailed
+        } catch KabanClientError.httpStatus(404, _) {
+            self.parkedCards = []
+        } catch {
+            // Keep prior parkedCards on transient refresh errors without failing main connection state.
+        }
+    }
+
+    func loadParkedCardBodyIfNeeded(board: String, cardId: String) async {
+        let client = makeKabanClient()
+        guard let fullCard = try? await client.fetchCard(board: board, cardId: cardId) else {
+            return
+        }
+        if let index = parkedCards.firstIndex(where: { $0.id == cardId && $0.board == board }) {
+            parkedCards[index] = fullCard
         }
     }
 
@@ -206,7 +263,12 @@ final class AmyAppModel {
 
     // MARK: - Settings
 
-    func saveSettings(_ updated: AmySettings, newToken: String?, newAgentToken: String? = nil) {
+    func saveSettings(
+        _ updated: AmySettings,
+        newToken: String?,
+        newAgentToken: String? = nil,
+        newSlackToken: String? = nil
+    ) {
         do {
             var sanitized = updated
             sanitized.pollIntervalSeconds = AmySettings.clampedPollInterval(updated.pollIntervalSeconds)
@@ -217,6 +279,9 @@ final class AmyAppModel {
             if let newAgentToken {
                 try settingsStore.saveAgentToken(newAgentToken)
             }
+            if let newSlackToken {
+                try settingsStore.saveSlackToken(newSlackToken)
+            }
             self.settings = sanitized
             self.selectedHarness = sanitized.defaultHarness
             if !sanitized.isExternalQAConfigured {
@@ -224,9 +289,11 @@ final class AmyAppModel {
             }
             self.hasSavedToken = settingsStore.resolveToken() != nil
             self.hasSavedAgentToken = settingsStore.resolveAgentToken() != nil
+            self.hasSavedSlackToken = settingsStore.resolveSlackToken() != nil
             self.errorBanner = nil
             self.showBanner("Settings saved.")
 
+            NotificationService.shared.configureIfSupported(enableNotifications: sanitized.enableNotifications)
             stopMonitoring()
             startMonitoring()
         } catch {
@@ -249,6 +316,16 @@ final class AmyAppModel {
             try settingsStore.saveAgentToken(nil)
             self.hasSavedAgentToken = settingsStore.resolveAgentToken() != nil
             self.showBanner("Agent Keychain token removed.")
+        } catch {
+            self.errorBanner = error.localizedDescription
+        }
+    }
+
+    func clearStoredSlackToken() {
+        do {
+            try settingsStore.saveSlackToken(nil)
+            self.hasSavedSlackToken = settingsStore.resolveSlackToken() != nil
+            self.showBanner("Slack Keychain token removed.")
         } catch {
             self.errorBanner = error.localizedDescription
         }
@@ -405,6 +482,177 @@ final class AmyAppModel {
 
     func reloadSessions() {
         sessions = sessionStore.loadAll()
+    }
+
+    // MARK: - Custom URL Routing, Background Capture & Parked Walkthrough
+
+    func handleIncomingURL(_ url: URL, openWindow: (String) -> Void) {
+        let now = Date()
+        if lastHandledURLString == url.absoluteString && now.timeIntervalSince(lastHandledURLAt) < 0.15 {
+            return
+        }
+        guard let route = AmyURLRouter.parse(url) else {
+            return
+        }
+        lastHandledURLString = url.absoluteString
+        lastHandledURLAt = now
+
+        switch route {
+        case .capture(let prefill):
+            prepareCapture(prefill: prefill)
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow("capture")
+
+        case .parkedWalkthrough:
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow("parked")
+            Task {
+                await refreshParkedCards()
+            }
+
+        case .notify(let payload):
+            NotificationService.shared.postNotification(
+                title: payload.title,
+                body: payload.body,
+                link: payload.link,
+                urgent: false,
+                enabled: settings.enableNotifications
+            )
+        }
+    }
+
+    func prepareCapture(prefill: CapturePrefill) {
+        activeCapturePrefill = prefill
+        activeCaptureRequestID = UUID()
+    }
+
+    @discardableResult
+    func prepareCaptureFromClipboard() -> CapturePrefill {
+        let rawClip = NSPasteboard.general.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let prefill: CapturePrefill
+        if let slack = SlackPermalink.findFirst(in: rawClip) {
+            prefill = CapturePrefill(
+                link: slack.url,
+                channel: slack.channelID,
+                ts: slack.messageTS
+            )
+        } else if !rawClip.isEmpty,
+            !rawClip.contains("\n"),
+            let url = URL(string: rawClip),
+            let scheme = url.scheme?.lowercased(),
+            (scheme == "http" || scheme == "https"),
+            url.host != nil
+        {
+            prefill = CapturePrefill(link: rawClip)
+        } else if !rawClip.isEmpty {
+            if rawClip.contains("\n") {
+                prefill = CapturePrefill(preview: rawClip)
+            } else {
+                prefill = CapturePrefill(intent: rawClip)
+            }
+        } else {
+            prefill = CapturePrefill()
+        }
+
+        prepareCapture(prefill: prefill)
+        return prefill
+    }
+
+    func fetchSlackPreview(link: String, fallbackPreview: String?) async -> SlackThreadSnapshot {
+        let client = SlackClient(tokenProvider: { [settingsStore] in settingsStore.resolveSlackToken() })
+        return await client.fetchThreadSnapshot(link: link, preview: fallbackPreview)
+    }
+
+    func submitBackgroundCapture(_ input: CaptureInput) {
+        let coordinator = captureCoordinator
+        runBackgroundCaptureTask(failurePrefix: "Capture failed", refreshParkedOnFailure: false) {
+            try await coordinator.capture(input)
+        }
+    }
+
+    func keepParkedCard(_ card: CardSummary, intent: String, isUrgentToggle: Bool) {
+        parkedCards.removeAll { $0.id == card.id && $0.board == card.board }
+        let coordinator = captureCoordinator
+        runBackgroundCaptureTask(failurePrefix: "Failed to keep parked card", refreshParkedOnFailure: true) {
+            try await coordinator.promoteParkedCard(
+                card,
+                intent: intent,
+                isUrgentToggle: isUrgentToggle
+            )
+        }
+    }
+
+    private func runBackgroundCaptureTask(
+        failurePrefix: String,
+        refreshParkedOnFailure: Bool,
+        operation: @escaping @Sendable () async throws -> CaptureResult
+    ) {
+        activeBackgroundCaptureCount += 1
+        let notificationsEnabled = settings.enableNotifications
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try await operation()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.activeBackgroundCaptureCount = max(0, self.activeBackgroundCaptureCount - 1)
+                    self.showBanner(result.notificationBody)
+                    let cardLink = self.kabanCardURLString(board: result.card.board, cardID: result.card.id)
+                    NotificationService.shared.postNotification(
+                        title: result.notificationTitle,
+                        body: result.notificationBody,
+                        link: cardLink,
+                        urgent: result.urgent,
+                        enabled: notificationsEnabled
+                    )
+                }
+                await self?.refreshKabanState()
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.activeBackgroundCaptureCount = max(0, self.activeBackgroundCaptureCount - 1)
+                    self.errorBanner = "\(failurePrefix): \(error.localizedDescription)"
+                    NotificationService.shared.postNotification(
+                        title: "Capture Failed",
+                        body: error.localizedDescription,
+                        urgent: false,
+                        enabled: notificationsEnabled
+                    )
+                }
+                if refreshParkedOnFailure {
+                    await self?.refreshParkedCards()
+                }
+            }
+        }
+    }
+
+    func dismissParkedCard(_ card: CardSummary) {
+        parkedCards.removeAll { $0.id == card.id && $0.board == card.board }
+        let client = makeKabanClient()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                _ = try await client.moveCard(board: card.board, cardId: card.id, to: "done")
+                await MainActor.run {
+                    self?.showBanner("Dismissed \(card.board)/\(card.id)")
+                }
+                await self?.refreshKabanState()
+            } catch {
+                await MainActor.run {
+                    self?.errorBanner = "Failed to dismiss card: \(error.localizedDescription)"
+                }
+                await self?.refreshParkedCards()
+            }
+        }
+    }
+
+    private func kabanCardURLString(board: String, cardID: String) -> String? {
+        guard var components = URLComponents(string: settings.normalizedKabanBaseURL) else {
+            return nil
+        }
+        components.path = "/boards/\(board)/cards/\(cardID)"
+        return components.url?.absoluteString
     }
 
     // MARK: - Kaban Capture & Promotion & Daily Notes

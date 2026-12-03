@@ -77,6 +77,7 @@ public struct KeychainTokenStore: TokenStore, Sendable {
     public static let defaultService = "xyz.databeets.amy.mac"
     public static let ownerAccount = "kaban-token"
     public static let agentAccount = "agent-kaban-token"
+    public static let slackAccount = "slack-token"
 
     public let service: String
     public let account: String
@@ -152,12 +153,13 @@ public struct KeychainTokenStore: TokenStore, Sendable {
     }
 }
 
-/// Persistent user configuration for Amy (excludes secrets such as `kabanToken` and `agentKabanToken`).
+/// Persistent user configuration for Amy (excludes secrets such as `kabanToken`, `agentKabanToken`, and `slackToken`).
 public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible {
     public static let defaultKabanBaseURL = "http://127.0.0.1:4180"
     public static let defaultOrgBrainPath = "~/org-brain"
     public static let defaultSkillsPath = "~/org-brain/skills"
     public static let defaultCaptureBoard = "amy"
+    public static let defaultPersonalBoard = "personal"
     public static let defaultPollIntervalSeconds = 30
     public static let defaultActorName = "owner"
 
@@ -169,6 +171,10 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
     public var customCommandTemplate: String
     public var externalQACommand: String
     public var defaultCaptureBoard: String
+    public var personalBoard: String
+    public var docFetchCommand: String
+    public var enableNotifications: Bool
+    public var useAIForCapture: Bool
     public var pollIntervalSeconds: Int
     public var defaultActor: String
 
@@ -181,6 +187,10 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         customCommandTemplate: String = "",
         externalQACommand: String = "",
         defaultCaptureBoard: String = AmySettings.defaultCaptureBoard,
+        personalBoard: String = AmySettings.defaultPersonalBoard,
+        docFetchCommand: String = "",
+        enableNotifications: Bool = true,
+        useAIForCapture: Bool = true,
         pollIntervalSeconds: Int = AmySettings.defaultPollIntervalSeconds,
         defaultActor: String = AmySettings.defaultActorName
     ) {
@@ -192,6 +202,10 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         self.customCommandTemplate = customCommandTemplate
         self.externalQACommand = externalQACommand
         self.defaultCaptureBoard = defaultCaptureBoard
+        self.personalBoard = personalBoard
+        self.docFetchCommand = docFetchCommand
+        self.enableNotifications = enableNotifications
+        self.useAIForCapture = useAIForCapture
         self.pollIntervalSeconds = Self.clampedPollInterval(pollIntervalSeconds)
         self.defaultActor = defaultActor
     }
@@ -205,6 +219,10 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         case customCommandTemplate
         case externalQACommand
         case defaultCaptureBoard
+        case personalBoard
+        case docFetchCommand
+        case enableNotifications
+        case useAIForCapture
         case pollIntervalSeconds
         case defaultActor
     }
@@ -225,6 +243,11 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         self.externalQACommand = try container.decodeIfPresent(String.self, forKey: .externalQACommand) ?? ""
         self.defaultCaptureBoard = try container.decodeIfPresent(String.self, forKey: .defaultCaptureBoard)
             ?? Self.defaultCaptureBoard
+        self.personalBoard = try container.decodeIfPresent(String.self, forKey: .personalBoard)
+            ?? Self.defaultPersonalBoard
+        self.docFetchCommand = try container.decodeIfPresent(String.self, forKey: .docFetchCommand) ?? ""
+        self.enableNotifications = try container.decodeIfPresent(Bool.self, forKey: .enableNotifications) ?? true
+        self.useAIForCapture = try container.decodeIfPresent(Bool.self, forKey: .useAIForCapture) ?? true
         let rawInterval = try container.decodeIfPresent(Int.self, forKey: .pollIntervalSeconds)
             ?? Self.defaultPollIntervalSeconds
         self.pollIntervalSeconds = Self.clampedPollInterval(rawInterval)
@@ -234,7 +257,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
 
     /// Deliberately excludes tokens or sensitive credentials from string descriptions.
     public var description: String {
-        "AmySettings(kabanBaseURL: \(normalizedKabanBaseURL), harness: \(defaultHarness.rawValue), captureBoard: \(defaultCaptureBoard), pollIntervalSeconds: \(pollIntervalSeconds), externalQAConfigured: \(isExternalQAConfigured))"
+        "AmySettings(kabanBaseURL: \(normalizedKabanBaseURL), harness: \(defaultHarness.rawValue), captureBoard: \(defaultCaptureBoard), personalBoard: \(normalizedPersonalBoard), pollIntervalSeconds: \(pollIntervalSeconds), externalQAConfigured: \(isExternalQAConfigured), docFetchConfigured: \(isDocFetchConfigured), notifications: \(enableNotifications), useAIForCapture: \(useAIForCapture))"
     }
 
     public var normalizedKabanBaseURL: String {
@@ -243,6 +266,15 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
             trimmed.removeLast()
         }
         return trimmed.isEmpty ? Self.defaultKabanBaseURL : trimmed
+    }
+
+    public var normalizedPersonalBoard: String {
+        let trimmed = personalBoard.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultPersonalBoard : trimmed
+    }
+
+    public var isDocFetchConfigured: Bool {
+        !docFetchCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public var kabanURL: URL? {
@@ -310,7 +342,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
     }
 }
 
-/// Manages loading/saving `AmySettings` (UserDefaults or JSON file) and resolving owner/agent Kaban tokens safely.
+/// Manages loading/saving `AmySettings` (UserDefaults or JSON file) and resolving owner, agent, and Slack tokens safely.
 public final class AmySettingsStore: @unchecked Sendable {
     public static let defaultsKey = "xyz.databeets.amy.settings.v1"
 
@@ -318,30 +350,35 @@ public final class AmySettingsStore: @unchecked Sendable {
     private let fileURL: URL?
     private let tokenStore: any TokenStore
     private let agentTokenStore: any TokenStore
+    private let slackTokenStore: any TokenStore
     private let lock = NSLock()
 
     public init(
         userDefaults: UserDefaults = .standard,
         fileURL: URL? = AmySettingsStore.defaultFileURL(),
         tokenStore: any TokenStore = KeychainTokenStore(account: KeychainTokenStore.ownerAccount),
-        agentTokenStore: any TokenStore = KeychainTokenStore(account: KeychainTokenStore.agentAccount)
+        agentTokenStore: any TokenStore = KeychainTokenStore(account: KeychainTokenStore.agentAccount),
+        slackTokenStore: any TokenStore = KeychainTokenStore(account: KeychainTokenStore.slackAccount)
     ) {
         self.userDefaults = userDefaults
         self.fileURL = fileURL
         self.tokenStore = tokenStore
         self.agentTokenStore = agentTokenStore
+        self.slackTokenStore = slackTokenStore
     }
 
     /// File-only initializer convenient for deterministic tests.
     public init(
         fileURL: URL,
         tokenStore: any TokenStore = InMemoryTokenStore(),
-        agentTokenStore: any TokenStore = InMemoryTokenStore()
+        agentTokenStore: any TokenStore = InMemoryTokenStore(),
+        slackTokenStore: any TokenStore = InMemoryTokenStore()
     ) {
         self.userDefaults = nil
         self.fileURL = fileURL
         self.tokenStore = tokenStore
         self.agentTokenStore = agentTokenStore
+        self.slackTokenStore = slackTokenStore
     }
 
     public static func defaultFileURL() -> URL {
@@ -391,7 +428,7 @@ public final class AmySettingsStore: @unchecked Sendable {
 
     /// Resolves the owner Kaban bearer token for direct UI actions: Keychain value first, then `KABAN_TOKEN` env fallback. Never logged or passed to spawned harnesses.
     public func resolveToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        Self.resolveToken(from: tokenStore, envKey: "KABAN_TOKEN", environment: environment)
+        Self.resolveToken(from: tokenStore, envKeys: ["KABAN_TOKEN"], environment: environment)
     }
 
     public func saveToken(_ token: String?) throws {
@@ -400,16 +437,25 @@ public final class AmySettingsStore: @unchecked Sendable {
 
     /// Resolves the scoped agent Kaban token for spawned CLI harnesses: Keychain (`agent-kaban-token`) first, then `KABAN_AGENT_TOKEN` env fallback. Never falls back to the owner token.
     public func resolveAgentToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        Self.resolveToken(from: agentTokenStore, envKey: "KABAN_AGENT_TOKEN", environment: environment)
+        Self.resolveToken(from: agentTokenStore, envKeys: ["KABAN_AGENT_TOKEN"], environment: environment)
     }
 
     public func saveAgentToken(_ token: String?) throws {
         try agentTokenStore.saveToken(token)
     }
 
+    /// Resolves the optional read-only Slack token: Keychain (`slack-token`) first, then `SLACK_TOKEN` / `SLACK_USER_TOKEN` env fallback. Never passed to spawned harnesses.
+    public func resolveSlackToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        Self.resolveToken(from: slackTokenStore, envKeys: ["SLACK_TOKEN", "SLACK_USER_TOKEN"], environment: environment)
+    }
+
+    public func saveSlackToken(_ token: String?) throws {
+        try slackTokenStore.saveToken(token)
+    }
+
     private static func resolveToken(
         from store: any TokenStore,
-        envKey: String,
+        envKeys: [String],
         environment: [String: String]
     ) -> String? {
         if let stored = try? store.loadToken() {
@@ -418,10 +464,12 @@ public final class AmySettingsStore: @unchecked Sendable {
                 return trimmed
             }
         }
-        if let envToken = environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !envToken.isEmpty
-        {
-            return envToken
+        for envKey in envKeys {
+            if let envToken = environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !envToken.isEmpty
+            {
+                return envToken
+            }
         }
         return nil
     }
