@@ -12,6 +12,7 @@ import Testing
         #expect(settings.orgBrainPath == "~/org-brain")
         #expect(settings.skillsPath == "~/org-brain/skills")
         #expect(settings.defaultHarness == .claude)
+        #expect(settings.yolo)
         #expect(settings.externalQACommand.isEmpty)
         #expect(!settings.isExternalQAConfigured)
         #expect(settings.defaultCaptureBoard == "amy")
@@ -154,10 +155,32 @@ import Testing
 
         [client]
         url = "http://localhost:4192"
+
+        [agents]
+        harness = "antigravity" # alias for .agy
+        model = "gemini-3-pro"
+        yolo = false # prompt before tools
+
+        [runners.context-analyst]
+        model = "runner-only-model"
+        yolo = true
         """)
         #expect(parsedClientSection.url == "http://localhost:4192")
         #expect(parsedClientSection.orgBrain == "~/org-brain-2")
         #expect(parsedClientSection.skills == ["~/single-line-skills"])
+        #expect(parsedClientSection.harness == .agy)
+        #expect(parsedClientSection.model == "gemini-3-pro")
+        #expect(parsedClientSection.yolo == false)
+
+        // Verify all [agents] harness spellings and invalid value tolerance.
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"claude\"\nyolo = true").harness == .claude)
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"claude\"\nyolo = true").yolo == true)
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"opencode\"").harness == .opencode)
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"agy\"").harness == .agy)
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"pi\"").harness == .pi)
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"command\"").harness == .command)
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"unknown\"\nyolo = \"yes\"").harness == nil)
+        #expect(DatabeetsSharedConfig.parse(toml: "[agents]\nharness = \"unknown\"\nyolo = \"yes\"").yolo == nil)
 
         let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempHome) }
@@ -174,6 +197,11 @@ import Testing
         url = "http://127.0.0.1:4191"
         org_brain = "~/shared-brain"
         skills = ["~/shared-skills-one", "~/shared-skills-two"]
+
+        [agents]
+        harness = "opencode"
+        model = "anthropic/claude-sonnet-4-6"
+        yolo = false
         """.write(to: configTOML, atomically: true, encoding: .utf8)
 
         let store = AmySettingsStore(
@@ -182,15 +210,17 @@ import Testing
             legacyFileURL: legacyJSON,
             sharedConfigURL: configTOML,
             tokenStore: InMemoryTokenStore(),
-            agentTokenStore: InMemoryTokenStore(),
             slackTokenStore: InMemoryTokenStore()
         )
 
-        // When amy.json, UserDefaults, and legacy settings do not exist, config.toml supplies defaults.
+        // When amy.json, UserDefaults, and legacy settings do not exist, config.toml supplies defaults including [agents].
         let fromShared = store.load()
         #expect(fromShared.kabanBaseURL == "http://127.0.0.1:4191")
         #expect(fromShared.orgBrainPath == "~/shared-brain")
         #expect(fromShared.skillsPath == "~/shared-skills-one")
+        #expect(fromShared.defaultHarness == .opencode)
+        #expect(fromShared.harnessModel == "anthropic/claude-sonnet-4-6")
+        #expect(fromShared.yolo == false)
 
         // discoveredSkillSearchPaths reads config.toml skills in tempHome/environment without host leakage.
         let searchPaths = fromShared.discoveredSkillSearchPaths(homeDirectory: tempHome.path, environment: [:])
@@ -205,12 +235,24 @@ import Testing
             ]
         )
 
-        // Once amy.json is saved, it overrides config.toml scalar defaults.
-        try store.save(AmySettings(kabanBaseURL: "http://127.0.0.1:4188", orgBrainPath: "~/explicit-brain", skillsPath: "~/explicit-skills"))
+        // Once amy.json is saved, it overrides config.toml scalar and [agents] defaults.
+        try store.save(
+            AmySettings(
+                kabanBaseURL: "http://127.0.0.1:4188",
+                orgBrainPath: "~/explicit-brain",
+                skillsPath: "~/explicit-skills",
+                defaultHarness: .pi,
+                harnessModel: "local-qwen",
+                yolo: true
+            )
+        )
         let fromAmyJSON = store.load()
         #expect(fromAmyJSON.kabanBaseURL == "http://127.0.0.1:4188")
         #expect(fromAmyJSON.orgBrainPath == "~/explicit-brain")
         #expect(fromAmyJSON.skillsPath == "~/explicit-skills")
+        #expect(fromAmyJSON.defaultHarness == .pi)
+        #expect(fromAmyJSON.harnessModel == "local-qwen")
+        #expect(fromAmyJSON.yolo == true)
         #expect(
             fromAmyJSON.discoveredSkillSearchPaths(homeDirectory: tempHome.path, environment: [:]) == [
                 "\(tempHome.path)/explicit-skills",
@@ -246,7 +288,6 @@ import Testing
             legacyFileURL: legacyURL,
             sharedConfigURL: tempHome.appendingPathComponent(".config/databeets/config.toml"),
             tokenStore: InMemoryTokenStore(),
-            agentTokenStore: InMemoryTokenStore(),
             slackTokenStore: InMemoryTokenStore()
         )
 
@@ -279,12 +320,10 @@ import Testing
 
         let settingsFile = tempDir.appendingPathComponent("settings.json")
         let tokenStore = InMemoryTokenStore()
-        let agentTokenStore = InMemoryTokenStore()
         let slackTokenStore = InMemoryTokenStore()
         let store = AmySettingsStore(
             fileURL: settingsFile,
             tokenStore: tokenStore,
-            agentTokenStore: agentTokenStore,
             slackTokenStore: slackTokenStore
         )
 
@@ -294,6 +333,7 @@ import Testing
             skillsPath: "~/custom-skills",
             defaultHarness: .opencode,
             harnessModel: "model-x",
+            yolo: false,
             customCommandTemplate: "echo {prompt}",
             externalQACommand: "",
             defaultCaptureBoard: "projects",
@@ -308,6 +348,7 @@ import Testing
         let reloaded = store.load()
         #expect(reloaded.normalizedKabanBaseURL == "http://127.0.0.1:4199")
         #expect(reloaded.defaultHarness == .opencode)
+        #expect(!reloaded.yolo)
         #expect(reloaded.defaultCaptureBoard == "projects")
         #expect(reloaded.normalizedPersonalBoard == "todo")
         #expect(reloaded.docFetchCommand == "gdoc-md {url}")
@@ -316,37 +357,24 @@ import Testing
         #expect(!reloaded.useAIForCapture)
         #expect(reloaded.pollIntervalSeconds == 5) // clamped minimum
 
-        // Env fallback when Keychain is empty
+        // Single optional Kaban token: nil when identity off, env fallback, Keychain override
+        #expect(store.resolveToken(environment: [:]) == nil)
         #expect(store.resolveToken(environment: ["KABAN_TOKEN": "  env-secret-123 \n"]) == "env-secret-123")
 
         // Keychain overrides env fallback
         try store.saveToken("  keychain-secret-456  ")
         #expect(store.resolveToken(environment: ["KABAN_TOKEN": "env-secret-123"]) == "keychain-secret-456")
 
-        // Agent token uses separate store and KABAN_AGENT_TOKEN fallback; NEVER falls back to owner token
         #expect(KeychainTokenStore.kabanService == "databeets.kaban")
         #expect(KeychainTokenStore.ownerAccount == "owner")
-        #expect(KeychainTokenStore.agentAccount == "agent:amy")
         #expect(KeychainTokenStore.amyService == "databeets.amy")
         #expect(KeychainTokenStore.slackAccount == "slack-token")
         #expect(KeychainTokenStore.legacyService == "xyz.databeets.amy.mac")
         #expect(KeychainTokenStore.legacyOwnerAccount == "kaban-token")
-        #expect(KeychainTokenStore.legacyAgentAccount == "agent-kaban-token")
         #expect(KeychainTokenStore.legacySlackAccount == "slack-token")
-        #expect(store.resolveAgentToken(environment: ["KABAN_TOKEN": "env-secret-123"]) == nil)
-        #expect(
-            store.resolveAgentToken(
-                environment: ["KABAN_TOKEN": "env-secret-123", "KABAN_AGENT_TOKEN": "  agent-env-789 \n"]
-            ) == "agent-env-789"
-        )
-        try store.saveAgentToken("  agent-keychain-999  ")
-        #expect(
-            store.resolveAgentToken(
-                environment: ["KABAN_TOKEN": "env-secret-123", "KABAN_AGENT_TOKEN": "agent-env-789"]
-            ) == "agent-keychain-999"
-        )
-        try store.saveAgentToken(nil)
-        #expect(store.resolveAgentToken(environment: ["KABAN_TOKEN": "env-secret-123"]) == nil)
+
+        try store.saveToken(nil)
+        #expect(store.resolveToken(environment: [:]) == nil)
 
         // Slack read-only token uses Keychain slack-token -> SLACK_TOKEN -> SLACK_USER_TOKEN
         #expect(KeychainTokenStore.slackAccount == "slack-token")
@@ -359,16 +387,15 @@ import Testing
         try store.saveSlackToken("xoxp-keychain-slack")
         #expect(store.resolveSlackToken(environment: ["SLACK_TOKEN": "xoxb-bot-2"]) == "xoxp-keychain-slack")
 
-        // Settings description and persisted JSON must never contain owner, agent, or Slack tokens
+        // Settings description and persisted JSON must never contain Kaban or Slack tokens
         updated.externalQACommand = "kb-cli --ask"
         let text = updated.description
+        #expect(text.contains("yolo: false"))
         #expect(!text.contains("keychain-secret-456"))
         #expect(!text.contains("env-secret-123"))
-        #expect(!text.contains("agent-keychain-999"))
         #expect(!text.contains("xoxp-keychain-slack"))
         let savedJSON = try String(contentsOf: settingsFile, encoding: .utf8)
         #expect(!savedJSON.contains("keychain-secret-456"))
-        #expect(!savedJSON.contains("agent-keychain-999"))
         #expect(!savedJSON.contains("xoxp-keychain-slack"))
     }
 
@@ -378,7 +405,12 @@ import Testing
         #expect(decoded.kabanBaseURL == "http://localhost:4180")
         #expect(decoded.orgBrainPath == "~/org-brain")
         #expect(decoded.defaultHarness == .claude)
+        #expect(decoded.yolo == true)
         #expect(decoded.pollIntervalSeconds == 30)
+
+        let explicitYoloFalse = Data(#"{"yolo":false}"#.utf8)
+        let decodedFalse = try JSONDecoder().decode(AmySettings.self, from: explicitYoloFalse)
+        #expect(decodedFalse.yolo == false)
     }
 
     @Test func keychainTokenStoreCanonicalWiringAndLegacyFallback() throws {
@@ -395,12 +427,6 @@ import Testing
         #expect(ownerKC.account == "owner")
         #expect(ownerKC.fallbackService == "xyz.databeets.amy.mac")
         #expect(ownerKC.fallbackAccount == "kaban-token")
-
-        let agentKC = try #require(defaultStore.agentTokenStore as? KeychainTokenStore)
-        #expect(agentKC.service == "databeets.kaban")
-        #expect(agentKC.account == "agent:amy")
-        #expect(agentKC.fallbackService == "xyz.databeets.amy.mac")
-        #expect(agentKC.fallbackAccount == "agent-kaban-token")
 
         let slackKC = try #require(defaultStore.slackTokenStore as? KeychainTokenStore)
         #expect(slackKC.service == "databeets.amy")

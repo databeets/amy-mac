@@ -16,22 +16,22 @@ import Testing
             externalQACommand: "kb-cli ask {prompt}"
         )
 
-        // claude with explicit scoped agent token
+        // claude with explicit optional Kaban token and default yolo=true
         let claudeSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "Plan today",
             systemPrompt: "Be crisp",
             harness: .claude,
             settings: settings,
-            agentKabanToken: "agent-scoped-tok",
+            kabanToken: "kaban-tok-123",
             homeDirectory: fakeHome
         )
         #expect(claudeSpec.executable == "claude")
-        #expect(claudeSpec.arguments == ["-p", "Plan today", "--output-format", "text", "--append-system-prompt", "Be crisp", "--model", "sonnet-test"])
+        #expect(claudeSpec.arguments == ["-p", "Plan today", "--output-format", "text", "--dangerously-skip-permissions", "--append-system-prompt", "Be crisp", "--model", "sonnet-test"])
         #expect(claudeSpec.environment["KABAN_URL"] == "http://127.0.0.1:4180")
-        #expect(claudeSpec.environment["KABAN_TOKEN"] == "agent-scoped-tok")
+        #expect(claudeSpec.environment["KABAN_TOKEN"] == "kaban-tok-123")
         #expect(claudeSpec.environment["KABAN_NO_CONFIG"] == "1")
 
-        // opencode (PWD must be orgBrainPath)
+        // opencode (PWD must be orgBrainPath, --auto when yolo=true)
         let openCodeSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "Summarize board",
             systemPrompt: "System guide",
@@ -43,11 +43,11 @@ import Testing
         #expect(openCodeSpec.workingDirectory == "\(fakeHome)/org-brain")
         #expect(openCodeSpec.environment["PWD"] == "\(fakeHome)/org-brain")
         #expect(openCodeSpec.outputFormat == .opencodeNDJSON)
-        #expect(openCodeSpec.arguments.prefix(5) == ["run", "--standalone", "--archived", "--format", "json"])
+        #expect(openCodeSpec.arguments.prefix(6) == ["run", "--standalone", "--archived", "--format", "json", "--auto"])
         #expect(openCodeSpec.arguments.contains("-m"))
         #expect(openCodeSpec.arguments.last?.contains("Summarize board") == true)
 
-        // agy
+        // agy (--dangerously-skip-permissions matches kaban-dispatcher antigravity adapter)
         let agySpec = try HarnessCommandBuilder.buildSpec(
             prompt: "Check risks",
             harness: .agy,
@@ -55,9 +55,9 @@ import Testing
             homeDirectory: fakeHome
         )
         #expect(agySpec.executable == "agy")
-        #expect(agySpec.arguments == ["-p", "Check risks", "--output-format", "text", "--model", "sonnet-test"])
+        #expect(agySpec.arguments == ["-p", "Check risks", "--output-format", "text", "--model", "sonnet-test", "--dangerously-skip-permissions"])
 
-        // pi with leading @ guard
+        // pi with leading @ guard and --approve
         let piSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "@alice asked about deployment",
             systemPrompt: "Sys",
@@ -67,7 +67,7 @@ import Testing
         )
         #expect(piSpec.executable == "pi")
         #expect(piSpec.outputFormat == .piNDJSON)
-        #expect(piSpec.arguments.prefix(3) == ["--mode", "json", "--no-session"])
+        #expect(piSpec.arguments.prefix(6) == ["--mode", "json", "--no-session", "--model", "sonnet-test", "--approve"])
         #expect(piSpec.arguments.last?.hasPrefix("@") == false)
         #expect(piSpec.arguments.last?.contains("@alice asked about deployment") == true)
 
@@ -101,26 +101,54 @@ import Testing
         }
     }
 
-    @Test func ownerTokenNeverLeakedToSpawnedProcesses() async throws {
+    @Test func yoloFlagToggleAcrossHarnesses() throws {
+        let fakeHome = "/tmp/amy-yolo-\(UUID().uuidString)"
+        let yoloOn = AmySettings(orgBrainPath: "~/org-brain", yolo: true)
+        let yoloOff = AmySettings(orgBrainPath: "~/org-brain", yolo: false)
+
+        // claude
+        let claudeOn = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .claude, settings: yoloOn, homeDirectory: fakeHome)
+        let claudeOff = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .claude, settings: yoloOff, homeDirectory: fakeHome)
+        #expect(claudeOn.arguments.contains("--dangerously-skip-permissions"))
+        #expect(!claudeOff.arguments.contains("--dangerously-skip-permissions"))
+
+        // opencode
+        let ocOn = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .opencode, settings: yoloOn, homeDirectory: fakeHome)
+        let ocOff = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .opencode, settings: yoloOff, homeDirectory: fakeHome)
+        #expect(ocOn.arguments.contains("--auto"))
+        #expect(!ocOff.arguments.contains("--auto"))
+
+        // agy
+        let agyOn = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .agy, settings: yoloOn, homeDirectory: fakeHome)
+        let agyOff = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .agy, settings: yoloOff, homeDirectory: fakeHome)
+        #expect(agyOn.arguments.contains("--dangerously-skip-permissions"))
+        #expect(!agyOff.arguments.contains("--dangerously-skip-permissions"))
+        #expect(!agyOn.arguments.contains("--yolo"))
+
+        // pi
+        let piOn = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .pi, settings: yoloOn, homeDirectory: fakeHome)
+        let piOff = try HarnessCommandBuilder.buildSpec(prompt: "hi", harness: .pi, settings: yoloOff, homeDirectory: fakeHome)
+        #expect(piOn.arguments.contains("--approve"))
+        #expect(!piOff.arguments.contains("--approve"))
+    }
+
+    @Test func optionalKabanTokenIsolationAndNoConfig() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = AmySettingsStore(
             fileURL: tempDir.appendingPathComponent("settings.json"),
-            tokenStore: InMemoryTokenStore(initialToken: "owner-keychain-secret"),
-            agentTokenStore: InMemoryTokenStore()
+            tokenStore: InMemoryTokenStore()
         )
         let parentEnv: [String: String] = [
             "PATH": "/usr/bin:/bin",
-            "KABAN_TOKEN": "owner-env-secret",
-            "KABAN_AGENT_TOKEN": "ambient-agent-secret",
+            "KABAN_TOKEN": "ambient-env-secret",
             "KABAN_NO_CONFIG": "0",
         ]
 
-        // Resolving agent token without dedicated config returns nil even when owner token is set.
-        #expect(store.resolveToken(environment: parentEnv) == "owner-keychain-secret")
-        #expect(store.resolveAgentToken(environment: ["KABAN_TOKEN": "owner-env-secret"]) == nil)
+        // Identity off: resolving token without stored token or KABAN_TOKEN returns nil.
+        #expect(store.resolveToken(environment: [:]) == nil)
 
         let settings = AmySettings(
             kabanBaseURL: "http://127.0.0.1:4195",
@@ -130,24 +158,23 @@ import Testing
             externalQACommand: "printf 'ext:%s\\n' \"${KABAN_TOKEN:-NONE}\""
         )
 
-        // When no agent token is configured, baseEnvironment's KABAN_TOKEN is stripped, KABAN_NO_CONFIG=1 is forced, and KABAN_URL only is passed.
+        // When identity is off (kabanToken == nil), ambient KABAN_TOKEN is stripped, KABAN_NO_CONFIG=1 is forced, and KABAN_URL only is passed.
         let unauthedSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "check",
             harness: .claude,
             settings: settings,
-            agentKabanToken: store.resolveAgentToken(environment: ["KABAN_TOKEN": "owner-env-secret"]),
+            kabanToken: store.resolveToken(environment: [:]),
             baseEnvironment: parentEnv
         )
         #expect(unauthedSpec.environment["KABAN_URL"] == "http://127.0.0.1:4195")
         #expect(unauthedSpec.environment["KABAN_TOKEN"] == nil)
-        #expect(unauthedSpec.environment["KABAN_AGENT_TOKEN"] == nil)
         #expect(unauthedSpec.environment["KABAN_NO_CONFIG"] == "1")
 
         // Same for External Q&A subprocesses.
         let extSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "check",
             settings: settings,
-            agentKabanToken: store.resolveAgentToken(environment: ["KABAN_TOKEN": "owner-env-secret"]),
+            kabanToken: store.resolveToken(environment: [:]),
             useExternalQA: true,
             baseEnvironment: parentEnv
         )
@@ -159,45 +186,44 @@ import Testing
         let directEnv = HarnessCommandBuilder.buildEnvironment(
             settings: settings,
             workingDirectory: tempDir.path,
-            agentKabanToken: nil,
+            kabanToken: nil,
             homeDirectory: tempDir.path,
             baseEnvironment: parentEnv
         )
         #expect(directEnv["KABAN_NO_CONFIG"] == "1")
+        #expect(directEnv["KABAN_TOKEN"] == nil)
 
-        // Live subprocess run confirms owner token is never visible inside spawned process and KABAN_NO_CONFIG=1 is set.
+        // Live subprocess run confirms KABAN_TOKEN is omitted when identity is off and KABAN_NO_CONFIG=1 is set.
         let runner = HarnessRunner()
-        let cmdNoAgentSpec = try HarnessCommandBuilder.buildSpec(
+        let cmdUnauthedSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "check",
             harness: .command,
             settings: settings,
-            agentKabanToken: store.resolveAgentToken(environment: ["KABAN_TOKEN": "owner-env-secret"]),
+            kabanToken: store.resolveToken(environment: [:]),
             baseEnvironment: parentEnv
         )
-        var noAgentOut = ""
-        for try await chunk in runner.run(spec: cmdNoAgentSpec) {
-            noAgentOut.append(chunk)
+        var noTokenOut = ""
+        for try await chunk in runner.run(spec: cmdUnauthedSpec) {
+            noTokenOut.append(chunk)
         }
-        #expect(noAgentOut.contains("url=http://127.0.0.1:4195|tok=NONE|noconf=1"))
-        #expect(!noAgentOut.contains("owner-keychain-secret"))
-        #expect(!noAgentOut.contains("owner-env-secret"))
+        #expect(noTokenOut.contains("url=http://127.0.0.1:4195|tok=NONE|noconf=1"))
+        #expect(!noTokenOut.contains("ambient-env-secret"))
 
-        // When a dedicated scoped agent token is saved, ONLY that agent token is injected.
-        try store.saveAgentToken("scoped-agent-789")
-        let cmdWithAgentSpec = try HarnessCommandBuilder.buildSpec(
+        // When a single optional Kaban token is configured, it is injected alongside KABAN_NO_CONFIG=1.
+        try store.saveToken("kaban-tok-789")
+        let cmdWithTokenSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "check",
             harness: .command,
             settings: settings,
-            agentKabanToken: store.resolveAgentToken(environment: parentEnv),
+            kabanToken: store.resolveToken(environment: parentEnv),
             baseEnvironment: parentEnv
         )
-        var withAgentOut = ""
-        for try await chunk in runner.run(spec: cmdWithAgentSpec) {
-            withAgentOut.append(chunk)
+        var withTokenOut = ""
+        for try await chunk in runner.run(spec: cmdWithTokenSpec) {
+            withTokenOut.append(chunk)
         }
-        #expect(withAgentOut.contains("url=http://127.0.0.1:4195|tok=scoped-agent-789|noconf=1"))
-        #expect(!withAgentOut.contains("owner-keychain-secret"))
-        #expect(!withAgentOut.contains("owner-env-secret"))
+        #expect(withTokenOut.contains("url=http://127.0.0.1:4195|tok=kaban-tok-789|noconf=1"))
+        #expect(!withTokenOut.contains("ambient-env-secret"))
     }
 
     @Test func ndjsonOutputParsers() {

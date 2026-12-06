@@ -8,8 +8,6 @@ struct SettingsView: View {
     @State private var draft: AmySettings
     @State private var tokenInput: String = ""
     @State private var tokenEdited: Bool = false
-    @State private var agentTokenInput: String = ""
-    @State private var agentTokenEdited: Bool = false
     @State private var slackTokenInput: String = ""
     @State private var slackTokenEdited: Bool = false
     @State private var connectionResult: ConnectionCheckResult?
@@ -48,8 +46,6 @@ struct SettingsView: View {
             draft = model.settings
             tokenInput = ""
             tokenEdited = false
-            agentTokenInput = ""
-            agentTokenEdited = false
             slackTokenInput = ""
             slackTokenEdited = false
             connectionResult = nil
@@ -76,11 +72,11 @@ struct SettingsView: View {
                 )
             }
 
-            Section("Owner Access Token (macOS Keychain)") {
+            Section("Kaban Token (optional — leave empty when identity is off)") {
                 SecureField(
                     model.hasSavedToken
                         ? "Token saved in Keychain / KABAN_TOKEN (enter to replace)"
-                        : "Optional owner Bearer token",
+                        : "Optional Kaban Bearer token (empty when identity is off)",
                     text: Binding(
                         get: { tokenInput },
                         set: {
@@ -91,7 +87,7 @@ struct SettingsView: View {
                 )
                 .textFieldStyle(.roundedBorder)
 
-                Text("Used only for direct Amy UI actions (Overview, Capture, Promote). Never passed to spawned CLI harnesses.")
+                Text("Optional Bearer token stored in macOS Keychain (databeets.kaban / owner) or KABAN_TOKEN. Leave empty when Kaban identity is off.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
@@ -110,6 +106,8 @@ struct SettingsView: View {
                     }
 
                     Spacer()
+
+                    saveButton
                 }
 
                 if let result = connectionResult {
@@ -119,40 +117,6 @@ struct SettingsView: View {
                     )
                     .font(.caption)
                     .foregroundStyle(result.ok ? .green : .red)
-                }
-            }
-
-            Section("Agent Kaban Token (scoped, for spawned harnesses)") {
-                SecureField(
-                    model.hasSavedAgentToken
-                        ? "Agent token saved in Keychain / KABAN_AGENT_TOKEN (enter to replace)"
-                        : "Optional scoped agent Bearer token",
-                    text: Binding(
-                        get: { agentTokenInput },
-                        set: {
-                            agentTokenInput = $0
-                            agentTokenEdited = true
-                        }
-                    )
-                )
-                .textFieldStyle(.roundedBorder)
-
-                Text("Injected as KABAN_TOKEN into spawned CLI harnesses only when explicitly set. Leave blank to pass KABAN_URL only — Amy never leaks your owner token to spawned processes.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                HStack {
-                    if model.hasSavedAgentToken {
-                        Button("Clear Agent Token") {
-                            agentTokenInput = ""
-                            agentTokenEdited = false
-                            model.clearStoredAgentToken()
-                        }
-                    }
-
-                    Spacer()
-
-                    saveButton
                 }
             }
         }
@@ -280,6 +244,11 @@ struct SettingsView: View {
                 TextField("Model override (optional)", text: $draft.harnessModel)
                     .textFieldStyle(.roundedBorder)
 
+                Toggle("Run without asking (yolo)", isOn: $draft.yolo)
+                Text("Passes each harness's permission-bypass flag (--dangerously-skip-permissions for Claude/Agy, --auto for OpenCode, --approve for Pi).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
                 TextField("Custom command template (when harness = command)", text: $draft.customCommandTemplate)
                     .textFieldStyle(.roundedBorder)
                 Text("Use {prompt} placeholder or read stdin / $AMY_PROMPT.")
@@ -306,18 +275,14 @@ struct SettingsView: View {
     private var saveButton: some View {
         Button("Save Settings") {
             let updatedToken = tokenEdited ? tokenInput : nil
-            let updatedAgentToken = agentTokenEdited ? agentTokenInput : nil
             let updatedSlackToken = slackTokenEdited ? slackTokenInput : nil
             model.saveSettings(
                 draft,
                 newToken: updatedToken,
-                newAgentToken: updatedAgentToken,
                 newSlackToken: updatedSlackToken
             )
             tokenInput = ""
             tokenEdited = false
-            agentTokenInput = ""
-            agentTokenEdited = false
             slackTokenInput = ""
             slackTokenEdited = false
         }

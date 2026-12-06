@@ -128,14 +128,12 @@ private struct SystemKeychainBackend: KeychainBackend {
 public struct KeychainTokenStore: TokenStore, Sendable {
     public static let kabanService = "databeets.kaban"
     public static let ownerAccount = "owner"
-    public static let agentAccount = "agent:amy"
 
     public static let amyService = "databeets.amy"
     public static let slackAccount = "slack-token"
 
     public static let legacyService = "xyz.databeets.amy.mac"
     public static let legacyOwnerAccount = "kaban-token"
-    public static let legacyAgentAccount = "agent-kaban-token"
     public static let legacySlackAccount = "slack-token"
 
     public static let defaultService = kabanService
@@ -256,7 +254,7 @@ public struct KeychainTokenStore: TokenStore, Sendable {
     }
 }
 
-/// Persistent user configuration for Amy (excludes secrets such as `kabanToken`, `agentKabanToken`, and `slackToken`).
+/// Persistent user configuration for Amy (excludes secrets such as `kabanToken` and `slackToken`).
 public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible {
     public static let defaultKabanBaseURL = "http://127.0.0.1:4180"
     public static let defaultOrgBrainPath = "~/org-brain"
@@ -271,6 +269,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
     public var skillsPath: String
     public var defaultHarness: HarnessKind
     public var harnessModel: String
+    public var yolo: Bool
     public var customCommandTemplate: String
     public var externalQACommand: String
     public var defaultCaptureBoard: String
@@ -287,6 +286,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         skillsPath: String = AmySettings.defaultSkillsPath,
         defaultHarness: HarnessKind = .claude,
         harnessModel: String = "",
+        yolo: Bool = true,
         customCommandTemplate: String = "",
         externalQACommand: String = "",
         defaultCaptureBoard: String = AmySettings.defaultCaptureBoard,
@@ -302,6 +302,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         self.skillsPath = skillsPath
         self.defaultHarness = defaultHarness
         self.harnessModel = harnessModel
+        self.yolo = yolo
         self.customCommandTemplate = customCommandTemplate
         self.externalQACommand = externalQACommand
         self.defaultCaptureBoard = defaultCaptureBoard
@@ -319,6 +320,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         case skillsPath
         case defaultHarness
         case harnessModel
+        case yolo
         case customCommandTemplate
         case externalQACommand
         case defaultCaptureBoard
@@ -341,6 +343,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         self.defaultHarness = try container.decodeIfPresent(HarnessKind.self, forKey: .defaultHarness)
             ?? .claude
         self.harnessModel = try container.decodeIfPresent(String.self, forKey: .harnessModel) ?? ""
+        self.yolo = try container.decodeIfPresent(Bool.self, forKey: .yolo) ?? true
         self.customCommandTemplate = try container.decodeIfPresent(String.self, forKey: .customCommandTemplate)
             ?? ""
         self.externalQACommand = try container.decodeIfPresent(String.self, forKey: .externalQACommand) ?? ""
@@ -360,7 +363,7 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
 
     /// Deliberately excludes tokens or sensitive credentials from string descriptions.
     public var description: String {
-        "AmySettings(kabanBaseURL: \(normalizedKabanBaseURL), harness: \(defaultHarness.rawValue), captureBoard: \(defaultCaptureBoard), personalBoard: \(normalizedPersonalBoard), pollIntervalSeconds: \(pollIntervalSeconds), externalQAConfigured: \(isExternalQAConfigured), docFetchConfigured: \(isDocFetchConfigured), notifications: \(enableNotifications), useAIForCapture: \(useAIForCapture))"
+        "AmySettings(kabanBaseURL: \(normalizedKabanBaseURL), harness: \(defaultHarness.rawValue), yolo: \(yolo), captureBoard: \(defaultCaptureBoard), personalBoard: \(normalizedPersonalBoard), pollIntervalSeconds: \(pollIntervalSeconds), externalQAConfigured: \(isExternalQAConfigured), docFetchConfigured: \(isDocFetchConfigured), notifications: \(enableNotifications), useAIForCapture: \(useAIForCapture))"
     }
 
     public var normalizedKabanBaseURL: String {
@@ -483,11 +486,24 @@ public struct DatabeetsSharedConfig: Equatable, Sendable {
     public var url: String?
     public var orgBrain: String?
     public var skills: [String]
+    public var harness: HarnessKind?
+    public var model: String?
+    public var yolo: Bool?
 
-    public init(url: String? = nil, orgBrain: String? = nil, skills: [String] = []) {
+    public init(
+        url: String? = nil,
+        orgBrain: String? = nil,
+        skills: [String] = [],
+        harness: HarnessKind? = nil,
+        model: String? = nil,
+        yolo: Bool? = nil
+    ) {
         self.url = url
         self.orgBrain = orgBrain
         self.skills = skills
+        self.harness = harness
+        self.model = model
+        self.yolo = yolo
     }
 
     public static func load(
@@ -517,6 +533,9 @@ public struct DatabeetsSharedConfig: Equatable, Sendable {
         var clientURL: String?
         var orgBrain: String?
         var skills: [String] = []
+        var agentsHarness: HarnessKind?
+        var agentsModel: String?
+        var agentsYolo: Bool?
         var section = ""
 
         var index = 0
@@ -569,14 +588,54 @@ public struct DatabeetsSharedConfig: Equatable, Sendable {
                 if let parsed = parseString(rawValue) {
                     clientURL = parsed
                 }
+            } else if section == "agents" {
+                switch key {
+                case "harness":
+                    if let parsed = parseHarness(rawValue) {
+                        agentsHarness = parsed
+                    }
+                case "model":
+                    if let parsed = parseString(rawValue) {
+                        agentsModel = parsed
+                    }
+                case "yolo":
+                    if let parsed = parseBool(rawValue) {
+                        agentsYolo = parsed
+                    }
+                default:
+                    break
+                }
             }
         }
 
         return DatabeetsSharedConfig(
             url: topLevelURL ?? clientURL,
             orgBrain: orgBrain,
-            skills: skills
+            skills: skills,
+            harness: agentsHarness,
+            model: agentsModel,
+            yolo: agentsYolo
         )
+    }
+
+    private static func parseHarness(_ raw: String) -> HarnessKind? {
+        guard let text = parseString(raw) else { return nil }
+        switch text.lowercased() {
+        case "claude": return .claude
+        case "opencode": return .opencode
+        case "agy", "antigravity": return .agy
+        case "pi": return .pi
+        case "command": return .command
+        default: return nil
+        }
+    }
+
+    private static func parseBool(_ raw: String) -> Bool? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "true": true
+        case "false": false
+        default: nil
+        }
     }
 
     private struct QuoteTracker {
@@ -704,7 +763,7 @@ public struct DatabeetsSharedConfig: Equatable, Sendable {
     }
 }
 
-/// Manages loading/saving `AmySettings` (`~/.config/databeets/amy.json` with UserDefaults, legacy, and shared `config.toml` fallbacks) and resolving owner, agent, and Slack tokens safely.
+/// Manages loading/saving `AmySettings` (`~/.config/databeets/amy.json` with UserDefaults, legacy, and shared `config.toml` fallbacks) and resolving optional Kaban and Slack tokens safely.
 public final class AmySettingsStore: @unchecked Sendable {
     public static let defaultsKey = "xyz.databeets.amy.settings.v1"
 
@@ -713,7 +772,6 @@ public final class AmySettingsStore: @unchecked Sendable {
     private let legacyFileURL: URL?
     private let sharedConfigURL: URL?
     let tokenStore: any TokenStore
-    let agentTokenStore: any TokenStore
     let slackTokenStore: any TokenStore
     private let lock = NSLock()
 
@@ -728,12 +786,6 @@ public final class AmySettingsStore: @unchecked Sendable {
             fallbackService: KeychainTokenStore.legacyService,
             fallbackAccount: KeychainTokenStore.legacyOwnerAccount
         ),
-        agentTokenStore: any TokenStore = KeychainTokenStore(
-            service: KeychainTokenStore.kabanService,
-            account: KeychainTokenStore.agentAccount,
-            fallbackService: KeychainTokenStore.legacyService,
-            fallbackAccount: KeychainTokenStore.legacyAgentAccount
-        ),
         slackTokenStore: any TokenStore = KeychainTokenStore(
             service: KeychainTokenStore.amyService,
             account: KeychainTokenStore.slackAccount,
@@ -746,7 +798,6 @@ public final class AmySettingsStore: @unchecked Sendable {
         self.legacyFileURL = legacyFileURL ?? Self.defaultLegacyFileURLIfAppropriate(for: fileURL)
         self.sharedConfigURL = sharedConfigURL ?? Self.defaultSharedConfigURLIfAppropriate(for: fileURL)
         self.tokenStore = tokenStore
-        self.agentTokenStore = agentTokenStore
         self.slackTokenStore = slackTokenStore
     }
 
@@ -756,7 +807,6 @@ public final class AmySettingsStore: @unchecked Sendable {
         legacyFileURL: URL? = nil,
         sharedConfigURL: URL? = nil,
         tokenStore: any TokenStore = InMemoryTokenStore(),
-        agentTokenStore: any TokenStore = InMemoryTokenStore(),
         slackTokenStore: any TokenStore = InMemoryTokenStore()
     ) {
         self.userDefaults = nil
@@ -764,7 +814,6 @@ public final class AmySettingsStore: @unchecked Sendable {
         self.legacyFileURL = legacyFileURL ?? Self.defaultLegacyFileURLIfAppropriate(for: fileURL)
         self.sharedConfigURL = sharedConfigURL ?? Self.defaultSharedConfigURLIfAppropriate(for: fileURL)
         self.tokenStore = tokenStore
-        self.agentTokenStore = agentTokenStore
         self.slackTokenStore = slackTokenStore
     }
 
@@ -874,6 +923,15 @@ public final class AmySettingsStore: @unchecked Sendable {
                 if let firstSkill = shared.skills.first, !firstSkill.isEmpty {
                     settings.skillsPath = firstSkill
                 }
+                if let harness = shared.harness {
+                    settings.defaultHarness = harness
+                }
+                if let model = shared.model, !model.isEmpty {
+                    settings.harnessModel = model
+                }
+                if let yolo = shared.yolo {
+                    settings.yolo = yolo
+                }
                 return settings
             }
             return AmySettings()
@@ -899,22 +957,13 @@ public final class AmySettingsStore: @unchecked Sendable {
         }
     }
 
-    /// Resolves the owner Kaban bearer token for direct UI actions: Keychain (`databeets.kaban` / `owner`, with legacy fallback) first, then `KABAN_TOKEN` env fallback. Never logged or passed to spawned harnesses.
+    /// Resolves the optional Kaban bearer token: Keychain (`databeets.kaban` / `owner`, with legacy fallback) first, then `KABAN_TOKEN` env fallback. Returns nil when identity is off.
     public func resolveToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         Self.resolveToken(from: tokenStore, envKeys: ["KABAN_TOKEN"], environment: environment)
     }
 
     public func saveToken(_ token: String?) throws {
         try tokenStore.saveToken(token)
-    }
-
-    /// Resolves the scoped agent Kaban token for spawned CLI harnesses: Keychain (`databeets.kaban` / `agent:amy`, with legacy fallback) first, then `KABAN_AGENT_TOKEN` env fallback. Never falls back to the owner token.
-    public func resolveAgentToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        Self.resolveToken(from: agentTokenStore, envKeys: ["KABAN_AGENT_TOKEN"], environment: environment)
-    }
-
-    public func saveAgentToken(_ token: String?) throws {
-        try agentTokenStore.saveToken(token)
     }
 
     /// Resolves the optional read-only Slack token: Keychain (`databeets.amy` / `slack-token`, with legacy fallback) first, then `SLACK_TOKEN` / `SLACK_USER_TOKEN` env fallback. Never passed to spawned harnesses.

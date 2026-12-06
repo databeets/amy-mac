@@ -179,8 +179,7 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
 
         let store = AmySettingsStore(
             fileURL: tempDir.appendingPathComponent("settings.json"),
-            tokenStore: InMemoryTokenStore(initialToken: "owner-secret-token"),
-            agentTokenStore: InMemoryTokenStore(initialToken: "scoped-agent-token"),
+            tokenStore: InMemoryTokenStore(),
             slackTokenStore: InMemoryTokenStore(initialToken: "xoxp-slack-readonly")
         )
         let settings = AmySettings(
@@ -267,14 +266,14 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(recorded[3].json["lane"] as? String == "up-next")
     }
 
-    @Test func captureUsesCustomAmyCaptureSkillAndNeverLeaksOwnerOrSlackTokens() async throws {
+    @Test func captureUsesCustomAmyCaptureSkillAndRespectsOptionalKabanToken() async throws {
         defer { MockCaptureURLProtocol.setHandler(nil) }
 
         final class CapturedBodies: @unchecked Sendable {
             private let lock = NSLock()
-            var lastBody: String = ""
-            func set(_ value: String) { lock.withLock { lastBody = value } }
-            func get() -> String { lock.withLock { lastBody } }
+            var bodies: [String] = []
+            func append(_ value: String) { lock.withLock { bodies.append(value) } }
+            func snapshot() -> [String] { lock.withLock { bodies } }
         }
         let captured = CapturedBodies()
 
@@ -285,7 +284,7 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
                     let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                     let cardBody = obj["body"] as? String
                 {
-                    captured.set(cardBody)
+                    captured.append(cardBody)
                 }
                 let cardJSON = #"{"id":"task-0101","board":"personal","title":"Custom Skill Title","lane":"inbox","urgency":1,"revision":1}"#
                 return (
@@ -317,8 +316,7 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
 
         let store = AmySettingsStore(
             fileURL: tempDir.appendingPathComponent("settings.json"),
-            tokenStore: InMemoryTokenStore(initialToken: "owner-top-secret-token"),
-            agentTokenStore: InMemoryTokenStore(initialToken: "scoped-agent-token"),
+            tokenStore: InMemoryTokenStore(),
             slackTokenStore: InMemoryTokenStore(initialToken: "xoxp-slack-secret-token")
         )
         let settings = AmySettings(
@@ -326,9 +324,9 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
             orgBrainPath: tempDir.path,
             skillsPath: tempDir.appendingPathComponent("skills").path,
             defaultHarness: .command,
-            customCommandTemplate: #"printf 'TITLE: Custom Skill Title\nSUMMARY:\nsys=%s|ktok=%s|stok=%s\n' "$AMY_SYSTEM_PROMPT" "${KABAN_TOKEN:-NONE}" "${SLACK_TOKEN:-NONE}""#,
+            customCommandTemplate: #"printf 'TITLE: Custom Skill Title\nSUMMARY:\nsys=%s|ktok=%s|noconf=%s|stok=%s\n' "$AMY_SYSTEM_PROMPT" "${KABAN_TOKEN:-NONE}" "${KABAN_NO_CONFIG:-NONE}" "${SLACK_TOKEN:-NONE}""#,
             personalBoard: "personal",
-            docFetchCommand: #"printf 'doc=%s|ktok=%s|stok=%s\n' {url} "${KABAN_TOKEN:-NONE}" "${SLACK_TOKEN:-NONE}""#,
+            docFetchCommand: #"printf 'doc=%s|ktok=%s|noconf=%s|stok=%s\n' {url} "${KABAN_TOKEN:-NONE}" "${KABAN_NO_CONFIG:-NONE}" "${SLACK_TOKEN:-NONE}""#,
             useAIForCapture: true
         )
         try store.save(settings)
@@ -341,21 +339,39 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
             environment: [:]
         )
 
-        let result = try await coordinator.capture(
+        // 1) Identity off: KABAN_TOKEN omitted, KABAN_NO_CONFIG=1 set, Slack token never leaked.
+        let unauthedResult = try await coordinator.capture(
             CaptureInput(
                 preview: "See https://docs.google.com/document/d/doc9/edit for details",
-                intent: "Verify skill and token isolation",
+                intent: "Verify skill and identity-off isolation",
                 isUrgentToggle: false,
                 targetBoard: "personal"
             )
         )
-        #expect(result.usedAI)
-        let body = captured.get()
-        #expect(body.contains("sys=Custom amy-capture system instruction."))
-        #expect(body.contains("ktok=scoped-agent-token"))
-        #expect(body.contains("doc=https://docs.google.com/document/d/doc9/edit|ktok=NONE|stok=NONE"))
-        #expect(!body.contains("owner-top-secret-token"))
-        #expect(!body.contains("xoxp-slack-secret-token"))
+        #expect(unauthedResult.usedAI)
+
+        // 2) Optional Kaban token configured: single token injected as KABAN_TOKEN alongside KABAN_NO_CONFIG=1.
+        try store.saveToken("kaban-optional-token")
+        let authedResult = try await coordinator.capture(
+            CaptureInput(
+                preview: "See https://docs.google.com/document/d/doc9/edit for details",
+                intent: "Verify optional token pass-through",
+                isUrgentToggle: false,
+                targetBoard: "personal"
+            )
+        )
+        #expect(authedResult.usedAI)
+
+        let bodies = captured.snapshot()
+        #expect(bodies.count == 2)
+        #expect(bodies[0].contains("sys=Custom amy-capture system instruction."))
+        #expect(bodies[0].contains("ktok=NONE|noconf=1|stok=NONE"))
+        #expect(bodies[0].contains("doc=https://docs.google.com/document/d/doc9/edit|ktok=NONE|noconf=1|stok=NONE"))
+        #expect(!bodies[0].contains("xoxp-slack-secret-token"))
+
+        #expect(bodies[1].contains("ktok=kaban-optional-token|noconf=1|stok=NONE"))
+        #expect(bodies[1].contains("doc=https://docs.google.com/document/d/doc9/edit|ktok=NONE|noconf=1|stok=NONE"))
+        #expect(!bodies[1].contains("xoxp-slack-secret-token"))
     }
 
     @Test func promoteParkedCardUpdatesAndMovesCardWithFallbackOnHarnessFailure() async throws {
@@ -416,8 +432,7 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
 
         let store = AmySettingsStore(
             fileURL: tempDir.appendingPathComponent("settings.json"),
-            tokenStore: InMemoryTokenStore(initialToken: "owner-tok"),
-            agentTokenStore: InMemoryTokenStore(),
+            tokenStore: InMemoryTokenStore(),
             slackTokenStore: InMemoryTokenStore()
         )
         // Failing harness verifies deterministic fallback still lands the card reliably!

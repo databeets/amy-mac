@@ -253,7 +253,7 @@ public final class CaptureCoordinator: @unchecked Sendable {
     private let settingsProvider: @Sendable () -> AmySettings
     private let kabanClientFactory: @Sendable (AmySettings) -> KabanClient
     private let slackClientFactory: @Sendable (AmySettings) -> SlackClient
-    private let agentTokenProvider: @Sendable () -> String?
+    private let kabanTokenProvider: @Sendable () -> String?
     private let harnessRunner: HarnessRunner
     private let docFetcher: DocFetchHandler
     private let homeDirectory: String
@@ -271,18 +271,18 @@ public final class CaptureCoordinator: @unchecked Sendable {
         self.kabanClientFactory = { settings in
             KabanClient(
                 baseURL: settings.normalizedKabanBaseURL,
-                tokenProvider: { settingsStore.resolveToken() },
+                tokenProvider: { settingsStore.resolveToken(environment: environment) },
                 defaultActor: settings.defaultActor,
                 transport: transport
             )
         }
         self.slackClientFactory = { _ in
             SlackClient(
-                tokenProvider: { settingsStore.resolveSlackToken() },
+                tokenProvider: { settingsStore.resolveSlackToken(environment: environment) },
                 transport: transport
             )
         }
-        self.agentTokenProvider = { settingsStore.resolveAgentToken() }
+        self.kabanTokenProvider = { settingsStore.resolveToken(environment: environment) }
         self.harnessRunner = harnessRunner
         self.docFetcher = docFetcher
         self.homeDirectory = homeDirectory
@@ -293,7 +293,7 @@ public final class CaptureCoordinator: @unchecked Sendable {
         settingsProvider: @escaping @Sendable () -> AmySettings,
         kabanClientFactory: @escaping @Sendable (AmySettings) -> KabanClient,
         slackClientFactory: @escaping @Sendable (AmySettings) -> SlackClient,
-        agentTokenProvider: @escaping @Sendable () -> String?,
+        kabanTokenProvider: @escaping @Sendable () -> String? = { nil },
         harnessRunner: HarnessRunner = HarnessRunner(),
         docFetcher: @escaping DocFetchHandler = CaptureCoordinator.defaultDocFetch,
         homeDirectory: String = NSHomeDirectory(),
@@ -302,7 +302,7 @@ public final class CaptureCoordinator: @unchecked Sendable {
         self.settingsProvider = settingsProvider
         self.kabanClientFactory = kabanClientFactory
         self.slackClientFactory = slackClientFactory
-        self.agentTokenProvider = agentTokenProvider
+        self.kabanTokenProvider = kabanTokenProvider
         self.harnessRunner = harnessRunner
         self.docFetcher = docFetcher
         self.homeDirectory = homeDirectory
@@ -468,7 +468,7 @@ public final class CaptureCoordinator: @unchecked Sendable {
         var env = HarnessCommandBuilder.buildEnvironment(
             settings: settings,
             workingDirectory: settings.resolvedOrgBrainPath(),
-            agentKabanToken: nil,
+            kabanToken: nil,
             homeDirectory: NSHomeDirectory(),
             baseEnvironment: ProcessInfo.processInfo.environment
         )
@@ -608,8 +608,9 @@ public final class CaptureCoordinator: @unchecked Sendable {
                 prompt: prompt,
                 systemPrompt: systemPrompt,
                 settings: settings,
-                agentKabanToken: agentTokenProvider(),
-                homeDirectory: homeDirectory
+                kabanToken: kabanTokenProvider(),
+                homeDirectory: homeDirectory,
+                baseEnvironment: environment
             )
             let rawOutput = try await Self.runWithTimeout(seconds: Self.harnessTimeoutSeconds) {
                 var collected = ""

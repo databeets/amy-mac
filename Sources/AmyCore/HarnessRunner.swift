@@ -79,7 +79,7 @@ public enum HarnessCommandBuilder {
         systemPrompt: String? = nil,
         harness: HarnessKind? = nil,
         settings: AmySettings,
-        agentKabanToken: String? = nil,
+        kabanToken: String? = nil,
         useExternalQA: Bool = false,
         homeDirectory: String = NSHomeDirectory(),
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
@@ -99,7 +99,7 @@ public enum HarnessCommandBuilder {
         var env = buildEnvironment(
             settings: settings,
             workingDirectory: workdir,
-            agentKabanToken: agentKabanToken,
+            kabanToken: kabanToken,
             homeDirectory: homeDirectory,
             baseEnvironment: baseEnvironment
         )
@@ -133,6 +133,9 @@ public enum HarnessCommandBuilder {
         switch selectedHarness {
         case .claude:
             var args = ["-p", trimmedPrompt, "--output-format", "text"]
+            if settings.yolo {
+                args.append("--dangerously-skip-permissions")
+            }
             if let effectiveSystem {
                 args.append(contentsOf: ["--append-system-prompt", effectiveSystem])
             }
@@ -151,6 +154,9 @@ public enum HarnessCommandBuilder {
         case .opencode:
             let combinedPrompt = combineSystemAndPrompt(systemPrompt: effectiveSystem, prompt: trimmedPrompt)
             var args = ["run", "--standalone", "--archived", "--format", "json"]
+            if settings.yolo {
+                args.append("--auto")
+            }
             if let effectiveModel {
                 args.append(contentsOf: ["-m", effectiveModel])
             }
@@ -170,6 +176,9 @@ public enum HarnessCommandBuilder {
             if let effectiveModel {
                 args.append(contentsOf: ["--model", effectiveModel])
             }
+            if settings.yolo {
+                args.append("--dangerously-skip-permissions")
+            }
             return HarnessCommandSpec(
                 harness: .agy,
                 executable: "agy",
@@ -184,6 +193,9 @@ public enum HarnessCommandBuilder {
             var args = ["--mode", "json", "--no-session"]
             if let effectiveModel {
                 args.append(contentsOf: ["--model", effectiveModel])
+            }
+            if settings.yolo {
+                args.append("--approve")
             }
             if let effectiveSystem {
                 args.append(contentsOf: ["--append-system-prompt", effectiveSystem])
@@ -265,7 +277,7 @@ public enum HarnessCommandBuilder {
     static func buildEnvironment(
         settings: AmySettings,
         workingDirectory: String,
-        agentKabanToken: String?,
+        kabanToken: String? = nil,
         homeDirectory: String,
         baseEnvironment: [String: String]
     ) -> [String: String] {
@@ -280,10 +292,10 @@ public enum HarnessCommandBuilder {
         env["PWD"] = workingDirectory
         env["AMY_ORG_BRAIN"] = workingDirectory
         env["KABAN_URL"] = settings.normalizedKabanBaseURL
-        // Isolate spawned CLI harnesses from the owner's ~/.config/databeets/kaban.toml and Keychain owner token.
+        // Isolate spawned CLI harnesses from ~/.config/databeets/kaban.toml and Keychain lookups inside child CLIs.
         env["KABAN_NO_CONFIG"] = "1"
-        // Only inject KABAN_TOKEN when a dedicated scoped agent token is configured; never pass the owner token.
-        if let token = agentKabanToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+        // Pass KABAN_TOKEN only when a Kaban token is configured; omit when identity is off.
+        if let token = kabanToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
             env["KABAN_TOKEN"] = token
         }
         return env

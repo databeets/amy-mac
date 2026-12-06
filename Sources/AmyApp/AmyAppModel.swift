@@ -21,7 +21,6 @@ final class AmyAppModel {
 
     var settings: AmySettings
     var hasSavedToken: Bool
-    var hasSavedAgentToken: Bool
     var hasSavedSlackToken: Bool
     var sessions: [AmySession] = []
     var selectedSessionID: UUID?
@@ -72,7 +71,6 @@ final class AmyAppModel {
         self.settings = loadedSettings
         self.selectedHarness = loadedSettings.defaultHarness
         self.hasSavedToken = settingsStore.resolveToken() != nil
-        self.hasSavedAgentToken = settingsStore.resolveAgentToken() != nil
         self.hasSavedSlackToken = settingsStore.resolveSlackToken() != nil
         self.sessions = sessionStore.loadAll()
         self.selectedSessionID = self.sessions.first?.id
@@ -266,7 +264,6 @@ final class AmyAppModel {
     func saveSettings(
         _ updated: AmySettings,
         newToken: String?,
-        newAgentToken: String? = nil,
         newSlackToken: String? = nil
     ) {
         do {
@@ -275,9 +272,6 @@ final class AmyAppModel {
             try settingsStore.save(sanitized)
             if let newToken {
                 try settingsStore.saveToken(newToken)
-            }
-            if let newAgentToken {
-                try settingsStore.saveAgentToken(newAgentToken)
             }
             if let newSlackToken {
                 try settingsStore.saveSlackToken(newSlackToken)
@@ -288,7 +282,6 @@ final class AmyAppModel {
                 self.useExternalQA = false
             }
             self.hasSavedToken = settingsStore.resolveToken() != nil
-            self.hasSavedAgentToken = settingsStore.resolveAgentToken() != nil
             self.hasSavedSlackToken = settingsStore.resolveSlackToken() != nil
             self.errorBanner = nil
             self.showBanner("Settings saved.")
@@ -306,16 +299,6 @@ final class AmyAppModel {
             try settingsStore.saveToken(nil)
             self.hasSavedToken = settingsStore.resolveToken() != nil
             self.showBanner("Keychain token removed.")
-        } catch {
-            self.errorBanner = error.localizedDescription
-        }
-    }
-
-    func clearStoredAgentToken() {
-        do {
-            try settingsStore.saveAgentToken(nil)
-            self.hasSavedAgentToken = settingsStore.resolveAgentToken() != nil
-            self.showBanner("Agent Keychain token removed.")
         } catch {
             self.errorBanner = error.localizedDescription
         }
@@ -783,7 +766,7 @@ final class AmyAppModel {
         errorBanner = nil
 
         let settingsSnapshot = settings
-        let agentToken = settingsStore.resolveAgentToken()
+        let kabanToken = settingsStore.resolveToken()
 
         activeRunTask = Task { [weak self] in
             guard let self else { return }
@@ -796,7 +779,7 @@ final class AmyAppModel {
                     systemPrompt: systemPrompt,
                     harness: harness,
                     settings: settingsSnapshot,
-                    agentKabanToken: agentToken,
+                    kabanToken: kabanToken,
                     useExternalQA: useExternalQA
                 )
 
