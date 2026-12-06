@@ -280,6 +280,8 @@ public enum HarnessCommandBuilder {
         env["PWD"] = workingDirectory
         env["AMY_ORG_BRAIN"] = workingDirectory
         env["KABAN_URL"] = settings.normalizedKabanBaseURL
+        // Isolate spawned CLI harnesses from the owner's ~/.config/databeets/kaban.toml and Keychain owner token.
+        env["KABAN_NO_CONFIG"] = "1"
         // Only inject KABAN_TOKEN when a dedicated scoped agent token is configured; never pass the owner token.
         if let token = agentKabanToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
             env["KABAN_TOKEN"] = token

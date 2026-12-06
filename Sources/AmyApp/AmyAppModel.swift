@@ -377,8 +377,10 @@ final class AmyAppModel {
         let userText: String
         if let input = initialInput?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty {
             userText = input
+        } else if let skillName = kind.skillName {
+            userText = "Run \(kind.title) (\(skillName))"
         } else {
-            userText = "Run \(kind.title) (\(kind.skillName))"
+            userText = "Run \(kind.title)"
         }
 
         let chosenHarness = harnessOverride ?? selectedHarness
@@ -742,7 +744,8 @@ final class AmyAppModel {
     func exportSessionMarkdownWithPanel(_ session: AmySession) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = "\(session.ritualKind.skillName)-\(OverviewSnapshot.dayString(from: session.createdAt)).md"
+        let baseName = session.ritualKind.skillName ?? session.ritualKind.rawValue
+        panel.nameFieldStringValue = "\(baseName)-\(OverviewSnapshot.dayString(from: session.createdAt)).md"
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
             do {

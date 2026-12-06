@@ -9,13 +9,13 @@ public enum RitualKind: String, Codable, CaseIterable, Sendable, Identifiable {
 
     public var id: String { rawValue }
 
-    public var skillName: String {
+    public var skillName: String? {
         switch self {
         case .morning: "amy-morning"
         case .evening: "amy-evening"
         case .weekly: "amy-weekly"
         case .projectCheck: "project-check"
-        case .qa: "amy-qa"
+        case .qa: nil
         }
     }
 
@@ -80,7 +80,7 @@ public struct LoadedSkill: Equatable, Sendable {
 public struct ResolvedRitual: Equatable, Sendable {
     public let kind: RitualKind
     public let title: String
-    public let skillName: String
+    public let skillName: String?
     public let systemPrompt: String
     public let initialPrompt: String
     public let skillSourcePath: String?
@@ -88,7 +88,7 @@ public struct ResolvedRitual: Equatable, Sendable {
     public init(
         kind: RitualKind,
         title: String,
-        skillName: String,
+        skillName: String?,
         systemPrompt: String,
         initialPrompt: String,
         skillSourcePath: String?
@@ -147,10 +147,16 @@ public enum RitualCatalog {
         date: Date = Date(),
         overview: OverviewSnapshot? = nil,
         focusInput: String? = nil,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> ResolvedRitual {
-        let searchPaths = settings.discoveredSkillSearchPaths(homeDirectory: homeDirectory)
-        let loaded = loadSkill(named: kind.skillName, searchPaths: searchPaths, fileManager: fileManager)
+        let searchPaths = settings.discoveredSkillSearchPaths(
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
+        let loaded = kind.skillName.flatMap {
+            loadSkill(named: $0, searchPaths: searchPaths, fileManager: fileManager)
+        }
         let systemPrompt = loaded?.content ?? fallbackSystemPrompt(for: kind)
         let initialPrompt = buildInitialPrompt(
             for: kind,
@@ -182,8 +188,13 @@ public enum RitualCatalog {
         let orgBrain = settings.resolvedOrgBrainPath(homeDirectory: homeDirectory)
         let kabanURL = settings.normalizedKabanBaseURL
 
+        let ritualLine = if let skillName = kind.skillName {
+            "Ritual: \(kind.title) (\(skillName))"
+        } else {
+            "Ritual: \(kind.title)"
+        }
         var lines: [String] = [
-            "Ritual: \(kind.title) (\(kind.skillName))",
+            ritualLine,
             "Date: \(today)",
             "Org Brain directory: \(orgBrain)",
             "Kaban server: \(kabanURL)",

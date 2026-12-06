@@ -29,6 +29,7 @@ import Testing
         #expect(claudeSpec.arguments == ["-p", "Plan today", "--output-format", "text", "--append-system-prompt", "Be crisp", "--model", "sonnet-test"])
         #expect(claudeSpec.environment["KABAN_URL"] == "http://127.0.0.1:4180")
         #expect(claudeSpec.environment["KABAN_TOKEN"] == "agent-scoped-tok")
+        #expect(claudeSpec.environment["KABAN_NO_CONFIG"] == "1")
 
         // opencode (PWD must be orgBrainPath)
         let openCodeSpec = try HarnessCommandBuilder.buildSpec(
@@ -114,6 +115,7 @@ import Testing
             "PATH": "/usr/bin:/bin",
             "KABAN_TOKEN": "owner-env-secret",
             "KABAN_AGENT_TOKEN": "ambient-agent-secret",
+            "KABAN_NO_CONFIG": "0",
         ]
 
         // Resolving agent token without dedicated config returns nil even when owner token is set.
@@ -124,11 +126,11 @@ import Testing
             kabanBaseURL: "http://127.0.0.1:4195",
             orgBrainPath: tempDir.path,
             defaultHarness: .command,
-            customCommandTemplate: "printf 'url=%s|tok=%s\\n' \"$KABAN_URL\" \"${KABAN_TOKEN:-NONE}\"",
+            customCommandTemplate: "printf 'url=%s|tok=%s|noconf=%s\\n' \"$KABAN_URL\" \"${KABAN_TOKEN:-NONE}\" \"${KABAN_NO_CONFIG:-NONE}\"",
             externalQACommand: "printf 'ext:%s\\n' \"${KABAN_TOKEN:-NONE}\""
         )
 
-        // When no agent token is configured, baseEnvironment's KABAN_TOKEN is stripped and KABAN_URL only is passed.
+        // When no agent token is configured, baseEnvironment's KABAN_TOKEN is stripped, KABAN_NO_CONFIG=1 is forced, and KABAN_URL only is passed.
         let unauthedSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "check",
             harness: .claude,
@@ -139,6 +141,7 @@ import Testing
         #expect(unauthedSpec.environment["KABAN_URL"] == "http://127.0.0.1:4195")
         #expect(unauthedSpec.environment["KABAN_TOKEN"] == nil)
         #expect(unauthedSpec.environment["KABAN_AGENT_TOKEN"] == nil)
+        #expect(unauthedSpec.environment["KABAN_NO_CONFIG"] == "1")
 
         // Same for External Q&A subprocesses.
         let extSpec = try HarnessCommandBuilder.buildSpec(
@@ -150,8 +153,19 @@ import Testing
         )
         #expect(extSpec.environment["KABAN_URL"] == "http://127.0.0.1:4195")
         #expect(extSpec.environment["KABAN_TOKEN"] == nil)
+        #expect(extSpec.environment["KABAN_NO_CONFIG"] == "1")
 
-        // Live subprocess run confirms owner token is never visible inside spawned process.
+        // Direct buildEnvironment check also forces KABAN_NO_CONFIG=1 over KABAN_NO_CONFIG=0.
+        let directEnv = HarnessCommandBuilder.buildEnvironment(
+            settings: settings,
+            workingDirectory: tempDir.path,
+            agentKabanToken: nil,
+            homeDirectory: tempDir.path,
+            baseEnvironment: parentEnv
+        )
+        #expect(directEnv["KABAN_NO_CONFIG"] == "1")
+
+        // Live subprocess run confirms owner token is never visible inside spawned process and KABAN_NO_CONFIG=1 is set.
         let runner = HarnessRunner()
         let cmdNoAgentSpec = try HarnessCommandBuilder.buildSpec(
             prompt: "check",
@@ -164,7 +178,7 @@ import Testing
         for try await chunk in runner.run(spec: cmdNoAgentSpec) {
             noAgentOut.append(chunk)
         }
-        #expect(noAgentOut.contains("url=http://127.0.0.1:4195|tok=NONE"))
+        #expect(noAgentOut.contains("url=http://127.0.0.1:4195|tok=NONE|noconf=1"))
         #expect(!noAgentOut.contains("owner-keychain-secret"))
         #expect(!noAgentOut.contains("owner-env-secret"))
 
@@ -181,7 +195,7 @@ import Testing
         for try await chunk in runner.run(spec: cmdWithAgentSpec) {
             withAgentOut.append(chunk)
         }
-        #expect(withAgentOut.contains("url=http://127.0.0.1:4195|tok=scoped-agent-789"))
+        #expect(withAgentOut.contains("url=http://127.0.0.1:4195|tok=scoped-agent-789|noconf=1"))
         #expect(!withAgentOut.contains("owner-keychain-secret"))
         #expect(!withAgentOut.contains("owner-env-secret"))
     }

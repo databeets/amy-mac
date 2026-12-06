@@ -291,11 +291,12 @@ public final class SessionStore: @unchecked Sendable {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
 
+        let ritualTag = session.ritualKind.skillName ?? session.ritualKind.rawValue
         var lines: [String] = [
             "# \(session.title)",
             "",
             "- **Session ID**: `\(session.id.uuidString)`",
-            "- **Ritual**: \(session.ritualKind.title) (`\(session.ritualKind.skillName)`)",
+            "- **Ritual**: \(session.ritualKind.title) (`\(ritualTag)`)",
             "- **Created**: \(iso.string(from: session.createdAt))",
             "- **Updated**: \(iso.string(from: session.updatedAt))",
         ]

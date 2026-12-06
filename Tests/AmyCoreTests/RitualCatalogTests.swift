@@ -31,7 +31,8 @@ import Testing
             .morning,
             settings: settings,
             homeDirectory: fakeHome,
-            overview: overview
+            overview: overview,
+            environment: [:]
         )
         #expect(!resolved.usedCustomSkill)
         #expect(resolved.skillName == "amy-morning")
@@ -65,12 +66,23 @@ import Testing
             orgBrainPath: tempDir.appendingPathComponent("org-brain").path,
             skillsPath: customSkillsDir.path
         )
-        let resolved = RitualCatalog.resolve(.morning, settings: settings, homeDirectory: tempDir.path)
+        let resolved = RitualCatalog.resolve(.morning, settings: settings, homeDirectory: tempDir.path, environment: [:])
 
         #expect(resolved.usedCustomSkill)
         #expect(resolved.skillSourcePath == skillFile.path)
         #expect(resolved.systemPrompt.hasPrefix("# Custom Morning Instructions"))
         #expect(!resolved.systemPrompt.contains("description: Custom morning skill"))
+
+        // Also test canonical ~/.config/databeets/skills discovery
+        let canonicalSkillDir = tempDir.appendingPathComponent(".config/databeets/skills/amy-weekly", isDirectory: true)
+        try FileManager.default.createDirectory(at: canonicalSkillDir, withIntermediateDirectories: true)
+        let weeklyFile = canonicalSkillDir.appendingPathComponent("SKILL.md")
+        try "# Canonical Weekly Skill\nReview shipped work.".write(to: weeklyFile, atomically: true, encoding: .utf8)
+
+        let weekly = RitualCatalog.resolve(.weekly, settings: settings, homeDirectory: tempDir.path, environment: [:])
+        #expect(weekly.usedCustomSkill)
+        #expect(weekly.skillSourcePath == weeklyFile.path)
+        #expect(weekly.systemPrompt.contains("Canonical Weekly Skill"))
 
         // Also test flat <skill>.md fallback in ~/.agents/skills
         let agentsSkills = tempDir.appendingPathComponent(".agents/skills", isDirectory: true)
@@ -78,9 +90,36 @@ import Testing
         let flatFile = agentsSkills.appendingPathComponent("amy-evening.md")
         try "# Flat Evening Skill\nCheck tomorrow's meetings.".write(to: flatFile, atomically: true, encoding: .utf8)
 
-        let evening = RitualCatalog.resolve(.evening, settings: settings, homeDirectory: tempDir.path)
+        let evening = RitualCatalog.resolve(.evening, settings: settings, homeDirectory: tempDir.path, environment: [:])
         #expect(evening.usedCustomSkill)
         #expect(evening.skillSourcePath == flatFile.path)
         #expect(evening.systemPrompt.contains("Flat Evening Skill"))
+    }
+
+    @Test func qaUsesBuiltInPromptWithoutDeadAmyQASkillLookup() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Even if a stray amy-qa/SKILL.md existed on disk, .qa should not perform a dead skill lookup.
+        let strayDir = tempDir.appendingPathComponent(".config/databeets/skills/amy-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: strayDir, withIntermediateDirectories: true)
+        try "# Stray QA".write(to: strayDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+
+        #expect(RitualKind.qa.skillName == nil)
+        let settings = AmySettings(orgBrainPath: "~/org-brain", skillsPath: "~/org-brain/skills")
+        let resolved = RitualCatalog.resolve(
+            .qa,
+            settings: settings,
+            homeDirectory: tempDir.path,
+            focusInput: "What should I do next?",
+            environment: [:]
+        )
+        #expect(!resolved.usedCustomSkill)
+        #expect(resolved.skillName == nil)
+        #expect(resolved.skillSourcePath == nil)
+        #expect(resolved.systemPrompt.contains("Ad Hoc Q&A"))
+        #expect(!resolved.systemPrompt.contains("Stray QA"))
+        #expect(resolved.initialPrompt.contains("Ritual: Ad Hoc Q&A\n"))
+        #expect(!resolved.initialPrompt.contains("amy-qa"))
     }
 }

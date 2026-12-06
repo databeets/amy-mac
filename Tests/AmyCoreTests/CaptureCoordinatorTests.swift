@@ -198,7 +198,8 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
         let coordinator = CaptureCoordinator(
             settingsStore: store,
             transport: transport,
-            homeDirectory: tempDir.path
+            homeDirectory: tempDir.path,
+            environment: [:]
         )
 
         // 1) Default capture (no urgent toggle/phrase) -> backlog, urgency=1
@@ -336,7 +337,8 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
         let coordinator = CaptureCoordinator(
             settingsStore: store,
             transport: transport,
-            homeDirectory: tempDir.path
+            homeDirectory: tempDir.path,
+            environment: [:]
         )
 
         let result = try await coordinator.capture(
@@ -433,7 +435,8 @@ private final class MockCaptureURLProtocol: URLProtocol, @unchecked Sendable {
         let coordinator = CaptureCoordinator(
             settingsStore: store,
             transport: transport,
-            homeDirectory: tempDir.path
+            homeDirectory: tempDir.path,
+            environment: [:]
         )
 
         let parkedCard = CardSummary(

@@ -72,25 +72,15 @@ public final class InMemoryTokenStore: TokenStore {
     }
 }
 
-/// Stores Kaban bearer tokens inside the user's macOS Keychain (never in UserDefaults or logs).
-public struct KeychainTokenStore: TokenStore, Sendable {
-    public static let defaultService = "xyz.databeets.amy.mac"
-    public static let ownerAccount = "kaban-token"
-    public static let agentAccount = "agent-kaban-token"
-    public static let slackAccount = "slack-token"
+protocol KeychainBackend: Sendable {
+    func readTokenData(service: String, account: String) -> (status: OSStatus, data: Data?)
+    func updateTokenData(_ data: Data, service: String, account: String) -> OSStatus
+    func addTokenData(_ data: Data, service: String, account: String) -> OSStatus
+    func deleteToken(service: String, account: String) -> OSStatus
+}
 
-    public let service: String
-    public let account: String
-
-    public init(
-        service: String = KeychainTokenStore.defaultService,
-        account: String = KeychainTokenStore.ownerAccount
-    ) {
-        self.service = service
-        self.account = account
-    }
-
-    public func loadToken() throws -> String? {
+private struct SystemKeychainBackend: KeychainBackend {
+    func readTokenData(service: String, account: String) -> (status: OSStatus, data: Data?) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -100,42 +90,132 @@ public struct KeychainTokenStore: TokenStore, Sendable {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess:
-            guard let data = result as? Data,
-                let token = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                !token.isEmpty
+        return (status, result as? Data)
+    }
+
+    func updateTokenData(_ data: Data, service: String, account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        return SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    func addTokenData(_ data: Data, service: String, account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        return SecItemAdd(query as CFDictionary, nil)
+    }
+
+    func deleteToken(service: String, account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        return SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// Stores Kaban and Slack bearer tokens inside the user's macOS Keychain (never in UserDefaults or logs).
+public struct KeychainTokenStore: TokenStore, Sendable {
+    public static let kabanService = "databeets.kaban"
+    public static let ownerAccount = "owner"
+    public static let agentAccount = "agent:amy"
+
+    public static let amyService = "databeets.amy"
+    public static let slackAccount = "slack-token"
+
+    public static let legacyService = "xyz.databeets.amy.mac"
+    public static let legacyOwnerAccount = "kaban-token"
+    public static let legacyAgentAccount = "agent-kaban-token"
+    public static let legacySlackAccount = "slack-token"
+
+    public static let defaultService = kabanService
+
+    public let service: String
+    public let account: String
+    public let fallbackService: String?
+    public let fallbackAccount: String?
+    private let backend: any KeychainBackend
+
+    public init(
+        service: String = KeychainTokenStore.kabanService,
+        account: String = KeychainTokenStore.ownerAccount,
+        fallbackService: String? = nil,
+        fallbackAccount: String? = nil
+    ) {
+        self.init(
+            service: service,
+            account: account,
+            fallbackService: fallbackService,
+            fallbackAccount: fallbackAccount,
+            backend: SystemKeychainBackend()
+        )
+    }
+
+    init(
+        service: String,
+        account: String,
+        fallbackService: String? = nil,
+        fallbackAccount: String? = nil,
+        backend: any KeychainBackend
+    ) {
+        self.service = service
+        self.account = account
+        self.fallbackService = fallbackService
+        self.fallbackAccount = fallbackAccount
+        self.backend = backend
+    }
+
+    private enum ReadResult {
+        case found(String?)
+        case notFound
+    }
+
+    public func loadToken() throws -> String? {
+        switch try readToken(service: service, account: account) {
+        case .found(let token):
+            return token
+        case .notFound:
+            guard let fallbackService,
+                let fallbackAccount,
+                (fallbackService, fallbackAccount) != (service, account)
             else {
                 return nil
             }
-            return token
-        case errSecItemNotFound:
-            return nil
-        default:
-            throw AmySettingsError.keychainFailure(status)
+            switch try readToken(service: fallbackService, account: fallbackAccount) {
+            case .found(let token):
+                return token
+            case .notFound:
+                return nil
+            }
         }
     }
 
     public func saveToken(_ token: String?) throws {
         let cleaned = token?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
 
         guard let cleaned, !cleaned.isEmpty else {
-            let status = SecItemDelete(baseQuery as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound {
-                throw AmySettingsError.keychainFailure(status)
+            try deleteItem(service: service, account: account)
+            if let fallbackService,
+                let fallbackAccount,
+                (fallbackService, fallbackAccount) != (service, account)
+            {
+                try deleteItem(service: fallbackService, account: fallbackAccount)
             }
             return
         }
 
         let data = Data(cleaned.utf8)
-        let updateAttributes: [String: Any] = [kSecValueData as String: data]
-        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttributes as CFDictionary)
+        let updateStatus = backend.updateTokenData(data, service: service, account: account)
         if updateStatus == errSecSuccess {
             return
         }
@@ -143,12 +223,35 @@ public struct KeychainTokenStore: TokenStore, Sendable {
             throw AmySettingsError.keychainFailure(updateStatus)
         }
 
-        var addQuery = baseQuery
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        let addStatus = backend.addTokenData(data, service: service, account: account)
         if addStatus != errSecSuccess {
             throw AmySettingsError.keychainFailure(addStatus)
+        }
+    }
+
+    private func readToken(service: String, account: String) throws -> ReadResult {
+        let (status, data) = backend.readTokenData(service: service, account: account)
+        switch status {
+        case errSecSuccess:
+            guard let data,
+                let token = String(data: data, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                !token.isEmpty
+            else {
+                return .found(nil)
+            }
+            return .found(token)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            throw AmySettingsError.keychainFailure(status)
+        }
+    }
+
+    private func deleteItem(service: String, account: String) throws {
+        let status = backend.deleteToken(service: service, account: account)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            throw AmySettingsError.keychainFailure(status)
         }
     }
 }
@@ -321,15 +424,48 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
         return expanded.isEmpty ? Self.expandTilde(Self.defaultSkillsPath, homeDirectory: homeDirectory) : expanded
     }
 
+    public static func databeetsConfigDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> URL {
+        if let xdg = environment["XDG_CONFIG_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !xdg.isEmpty
+        {
+            let expanded = expandTilde(xdg, homeDirectory: homeDirectory)
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+                .appendingPathComponent("databeets", isDirectory: true)
+        }
+        return URL(fileURLWithPath: homeDirectory, isDirectory: true)
+            .appendingPathComponent(".config/databeets", isDirectory: true)
+    }
+
     /// Ordered, deduplicated directories searched for `<skill>/SKILL.md` or `<skill>.md`.
-    public func discoveredSkillSearchPaths(homeDirectory: String = NSHomeDirectory()) -> [String] {
-        let candidates = [
-            resolvedSkillsPath(homeDirectory: homeDirectory),
+    public func discoveredSkillSearchPaths(
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
+        let homeURL = URL(fileURLWithPath: homeDirectory, isDirectory: true)
+        let sharedSkills = DatabeetsSharedConfig.load(
+            environment: environment,
+            homeDirectory: homeURL
+        ).skills.map { Self.expandTilde($0, homeDirectory: homeDirectory) }
+
+        let canonicalDatabeetsSkills = Self.databeetsConfigDirectory(
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
+        .appendingPathComponent("skills", isDirectory: true)
+        .path
+
+        var candidates = [resolvedSkillsPath(homeDirectory: homeDirectory)]
+        candidates.append(contentsOf: sharedSkills)
+        candidates.append(contentsOf: [
+            canonicalDatabeetsSkills,
             URL(fileURLWithPath: resolvedOrgBrainPath(homeDirectory: homeDirectory), isDirectory: true)
                 .appendingPathComponent(".agents/skills").path,
             Self.expandTilde("~/.claude/skills", homeDirectory: homeDirectory),
             Self.expandTilde("~/.agents/skills", homeDirectory: homeDirectory),
-        ]
+        ])
         var seen = Set<String>()
         var ordered: [String] = []
         for path in candidates where !path.isEmpty {
@@ -342,26 +478,273 @@ public struct AmySettings: Codable, Equatable, Sendable, CustomStringConvertible
     }
 }
 
-/// Manages loading/saving `AmySettings` (UserDefaults or JSON file) and resolving owner, agent, and Slack tokens safely.
+/// Pure-Swift reader for shared defaults in `~/.config/databeets/config.toml` (`DATABEETS_CONFIG` / `XDG_CONFIG_HOME`).
+public struct DatabeetsSharedConfig: Equatable, Sendable {
+    public var url: String?
+    public var orgBrain: String?
+    public var skills: [String]
+
+    public init(url: String? = nil, orgBrain: String? = nil, skills: [String] = []) {
+        self.url = url
+        self.orgBrain = orgBrain
+        self.skills = skills
+    }
+
+    public static func load(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> DatabeetsSharedConfig {
+        let configURL = AmySettingsStore.sharedConfigFileURL(
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
+        return load(from: configURL)
+    }
+
+    public static func load(from fileURL: URL) -> DatabeetsSharedConfig {
+        guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            return DatabeetsSharedConfig()
+        }
+        return parse(toml: text)
+    }
+
+    public static func parse(toml: String) -> DatabeetsSharedConfig {
+        let lines = toml.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        var topLevelURL: String?
+        var clientURL: String?
+        var orgBrain: String?
+        var skills: [String] = []
+        var section = ""
+
+        var index = 0
+        while index < lines.count {
+            let line = stripComment(lines[index]).trimmingCharacters(in: .whitespacesAndNewlines)
+            index += 1
+            guard !line.isEmpty else { continue }
+
+            if line.hasPrefix("[") {
+                if !line.hasPrefix("[["), line.hasSuffix("]") {
+                    section = line.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    section = line
+                }
+                continue
+            }
+
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+            var rawValue = line[line.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if rawValue.hasPrefix("[") {
+                while bracketBalance(of: rawValue) > 0 && index < lines.count {
+                    let next = stripComment(lines[index]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    index += 1
+                    if !next.isEmpty {
+                        rawValue += " " + next
+                    }
+                }
+            }
+
+            if section.isEmpty {
+                switch key {
+                case "url":
+                    if let parsed = parseString(rawValue) {
+                        topLevelURL = parsed
+                    }
+                case "org_brain":
+                    if let parsed = parseString(rawValue) {
+                        orgBrain = parsed
+                    }
+                case "skills":
+                    if let parsed = parseStringArray(rawValue) {
+                        skills = parsed
+                    }
+                default:
+                    break
+                }
+            } else if section == "client", key == "url" {
+                if let parsed = parseString(rawValue) {
+                    clientURL = parsed
+                }
+            }
+        }
+
+        return DatabeetsSharedConfig(
+            url: topLevelURL ?? clientURL,
+            orgBrain: orgBrain,
+            skills: skills
+        )
+    }
+
+    private struct QuoteTracker {
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+
+        var isQuoted: Bool { inDouble || inSingle }
+
+        mutating func consume(_ ch: Character) {
+            if inDouble {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+            } else if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                }
+            } else if ch == "\"" {
+                inDouble = true
+            } else if ch == "'" {
+                inSingle = true
+            }
+        }
+    }
+
+    private static func stripComment(_ line: String) -> String {
+        var quotes = QuoteTracker()
+        for idx in line.indices {
+            let ch = line[idx]
+            if !quotes.isQuoted && ch == "#" {
+                return String(line[..<idx])
+            }
+            quotes.consume(ch)
+        }
+        return line
+    }
+
+    private static func bracketBalance(of text: String) -> Int {
+        var quotes = QuoteTracker()
+        var depth = 0
+        for ch in text {
+            if !quotes.isQuoted {
+                if ch == "[" {
+                    depth += 1
+                } else if ch == "]" {
+                    depth -= 1
+                }
+            }
+            quotes.consume(ch)
+        }
+        return depth
+    }
+
+    private static func parseString(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return nil }
+        if trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") {
+            let inner = trimmed.dropFirst().dropLast()
+            var result = ""
+            var escaped = false
+            for ch in inner {
+                if escaped {
+                    switch ch {
+                    case "n": result.append("\n")
+                    case "r": result.append("\r")
+                    case "t": result.append("\t")
+                    case "\"": result.append("\"")
+                    case "\\": result.append("\\")
+                    default: result.append(ch)
+                    }
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    return nil
+                } else {
+                    result.append(ch)
+                }
+            }
+            guard !escaped else { return nil }
+            let cleaned = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        if trimmed.hasPrefix("'"), trimmed.hasSuffix("'") {
+            let inner = trimmed.dropFirst().dropLast()
+            guard !inner.contains("'") else { return nil }
+            let cleaned = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        return nil
+    }
+
+    private static func parseStringArray(_ raw: String) -> [String]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("["), trimmed.hasSuffix("]") else { return nil }
+        let inner = trimmed.dropFirst().dropLast()
+        var items: [String] = []
+        var current = ""
+        var quotes = QuoteTracker()
+
+        func flush() {
+            let token = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            current = ""
+            guard !token.isEmpty else { return }
+            if let value = parseString(token) {
+                items.append(value)
+            }
+        }
+
+        for ch in inner {
+            if !quotes.isQuoted && ch == "," {
+                flush()
+            } else {
+                current.append(ch)
+                quotes.consume(ch)
+            }
+        }
+        flush()
+        return items
+    }
+}
+
+/// Manages loading/saving `AmySettings` (`~/.config/databeets/amy.json` with UserDefaults, legacy, and shared `config.toml` fallbacks) and resolving owner, agent, and Slack tokens safely.
 public final class AmySettingsStore: @unchecked Sendable {
     public static let defaultsKey = "xyz.databeets.amy.settings.v1"
 
     private let userDefaults: UserDefaults?
     private let fileURL: URL?
-    private let tokenStore: any TokenStore
-    private let agentTokenStore: any TokenStore
-    private let slackTokenStore: any TokenStore
+    private let legacyFileURL: URL?
+    private let sharedConfigURL: URL?
+    let tokenStore: any TokenStore
+    let agentTokenStore: any TokenStore
+    let slackTokenStore: any TokenStore
     private let lock = NSLock()
 
     public init(
         userDefaults: UserDefaults = .standard,
         fileURL: URL? = AmySettingsStore.defaultFileURL(),
-        tokenStore: any TokenStore = KeychainTokenStore(account: KeychainTokenStore.ownerAccount),
-        agentTokenStore: any TokenStore = KeychainTokenStore(account: KeychainTokenStore.agentAccount),
-        slackTokenStore: any TokenStore = KeychainTokenStore(account: KeychainTokenStore.slackAccount)
+        legacyFileURL: URL? = nil,
+        sharedConfigURL: URL? = nil,
+        tokenStore: any TokenStore = KeychainTokenStore(
+            service: KeychainTokenStore.kabanService,
+            account: KeychainTokenStore.ownerAccount,
+            fallbackService: KeychainTokenStore.legacyService,
+            fallbackAccount: KeychainTokenStore.legacyOwnerAccount
+        ),
+        agentTokenStore: any TokenStore = KeychainTokenStore(
+            service: KeychainTokenStore.kabanService,
+            account: KeychainTokenStore.agentAccount,
+            fallbackService: KeychainTokenStore.legacyService,
+            fallbackAccount: KeychainTokenStore.legacyAgentAccount
+        ),
+        slackTokenStore: any TokenStore = KeychainTokenStore(
+            service: KeychainTokenStore.amyService,
+            account: KeychainTokenStore.slackAccount,
+            fallbackService: KeychainTokenStore.legacyService,
+            fallbackAccount: KeychainTokenStore.legacySlackAccount
+        )
     ) {
         self.userDefaults = userDefaults
         self.fileURL = fileURL
+        self.legacyFileURL = legacyFileURL ?? Self.defaultLegacyFileURLIfAppropriate(for: fileURL)
+        self.sharedConfigURL = sharedConfigURL ?? Self.defaultSharedConfigURLIfAppropriate(for: fileURL)
         self.tokenStore = tokenStore
         self.agentTokenStore = agentTokenStore
         self.slackTokenStore = slackTokenStore
@@ -370,38 +753,128 @@ public final class AmySettingsStore: @unchecked Sendable {
     /// File-only initializer convenient for deterministic tests.
     public init(
         fileURL: URL,
+        legacyFileURL: URL? = nil,
+        sharedConfigURL: URL? = nil,
         tokenStore: any TokenStore = InMemoryTokenStore(),
         agentTokenStore: any TokenStore = InMemoryTokenStore(),
         slackTokenStore: any TokenStore = InMemoryTokenStore()
     ) {
         self.userDefaults = nil
         self.fileURL = fileURL
+        self.legacyFileURL = legacyFileURL ?? Self.defaultLegacyFileURLIfAppropriate(for: fileURL)
+        self.sharedConfigURL = sharedConfigURL ?? Self.defaultSharedConfigURLIfAppropriate(for: fileURL)
         self.tokenStore = tokenStore
         self.agentTokenStore = agentTokenStore
         self.slackTokenStore = slackTokenStore
     }
 
     public static func defaultFileURL() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-        return base
+        defaultFileURL(
+            environment: ProcessInfo.processInfo.environment,
+            homeDirectory: FileManager.default.homeDirectoryForCurrentUser
+        )
+    }
+
+    public static func defaultFileURL(
+        environment: [String: String],
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        AmySettings.databeetsConfigDirectory(
+            environment: environment,
+            homeDirectory: homeDirectory.path
+        )
+        .appendingPathComponent("amy.json", isDirectory: false)
+    }
+
+    public static func sharedConfigFileURL() -> URL {
+        sharedConfigFileURL(
+            environment: ProcessInfo.processInfo.environment,
+            homeDirectory: FileManager.default.homeDirectoryForCurrentUser
+        )
+    }
+
+    public static func sharedConfigFileURL(
+        environment: [String: String],
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let override = environment["DATABEETS_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !override.isEmpty
+        {
+            let expanded = AmySettings.expandTilde(override, homeDirectory: homeDirectory.path)
+            return URL(fileURLWithPath: expanded, isDirectory: false)
+        }
+        return AmySettings.databeetsConfigDirectory(
+            environment: environment,
+            homeDirectory: homeDirectory.path
+        )
+        .appendingPathComponent("config.toml", isDirectory: false)
+    }
+
+    public static func legacyFileURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
             .appendingPathComponent("Amy", isDirectory: true)
             .appendingPathComponent("settings.json", isDirectory: false)
     }
 
+    private static func defaultLegacyFileURLIfAppropriate(for fileURL: URL?) -> URL? {
+        guard let fileURL,
+            fileURL.standardizedFileURL == defaultFileURL().standardizedFileURL
+        else {
+            return nil
+        }
+        return legacyFileURL()
+    }
+
+    private static func defaultSharedConfigURLIfAppropriate(for fileURL: URL?) -> URL? {
+        guard let fileURL,
+            fileURL.standardizedFileURL == defaultFileURL().standardizedFileURL
+        else {
+            return nil
+        }
+        return sharedConfigFileURL()
+    }
+
+    private static func decodeSettings(at url: URL) -> AmySettings? {
+        guard let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(AmySettings.self, from: data)
+    }
+
     public func load() -> AmySettings {
         lock.withLock {
+            if let fileURL,
+                let decoded = Self.decodeSettings(at: fileURL)
+            {
+                return decoded
+            }
             if let userDefaults,
                 let data = userDefaults.data(forKey: Self.defaultsKey),
                 let decoded = try? JSONDecoder().decode(AmySettings.self, from: data)
             {
                 return decoded
             }
-            if let fileURL,
-                let data = try? Data(contentsOf: fileURL),
-                let decoded = try? JSONDecoder().decode(AmySettings.self, from: data)
+            if let legacyFileURL,
+                let decoded = Self.decodeSettings(at: legacyFileURL)
             {
                 return decoded
+            }
+            if let sharedConfigURL {
+                let shared = DatabeetsSharedConfig.load(from: sharedConfigURL)
+                var settings = AmySettings()
+                if let url = shared.url, !url.isEmpty {
+                    settings.kabanBaseURL = url
+                }
+                if let orgBrain = shared.orgBrain, !orgBrain.isEmpty {
+                    settings.orgBrainPath = orgBrain
+                }
+                if let firstSkill = shared.skills.first, !firstSkill.isEmpty {
+                    settings.skillsPath = firstSkill
+                }
+                return settings
             }
             return AmySettings()
         }
@@ -426,7 +899,7 @@ public final class AmySettingsStore: @unchecked Sendable {
         }
     }
 
-    /// Resolves the owner Kaban bearer token for direct UI actions: Keychain value first, then `KABAN_TOKEN` env fallback. Never logged or passed to spawned harnesses.
+    /// Resolves the owner Kaban bearer token for direct UI actions: Keychain (`databeets.kaban` / `owner`, with legacy fallback) first, then `KABAN_TOKEN` env fallback. Never logged or passed to spawned harnesses.
     public func resolveToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         Self.resolveToken(from: tokenStore, envKeys: ["KABAN_TOKEN"], environment: environment)
     }
@@ -435,7 +908,7 @@ public final class AmySettingsStore: @unchecked Sendable {
         try tokenStore.saveToken(token)
     }
 
-    /// Resolves the scoped agent Kaban token for spawned CLI harnesses: Keychain (`agent-kaban-token`) first, then `KABAN_AGENT_TOKEN` env fallback. Never falls back to the owner token.
+    /// Resolves the scoped agent Kaban token for spawned CLI harnesses: Keychain (`databeets.kaban` / `agent:amy`, with legacy fallback) first, then `KABAN_AGENT_TOKEN` env fallback. Never falls back to the owner token.
     public func resolveAgentToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         Self.resolveToken(from: agentTokenStore, envKeys: ["KABAN_AGENT_TOKEN"], environment: environment)
     }
@@ -444,7 +917,7 @@ public final class AmySettingsStore: @unchecked Sendable {
         try agentTokenStore.saveToken(token)
     }
 
-    /// Resolves the optional read-only Slack token: Keychain (`slack-token`) first, then `SLACK_TOKEN` / `SLACK_USER_TOKEN` env fallback. Never passed to spawned harnesses.
+    /// Resolves the optional read-only Slack token: Keychain (`databeets.amy` / `slack-token`, with legacy fallback) first, then `SLACK_TOKEN` / `SLACK_USER_TOKEN` env fallback. Never passed to spawned harnesses.
     public func resolveSlackToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         Self.resolveToken(from: slackTokenStore, envKeys: ["SLACK_TOKEN", "SLACK_USER_TOKEN"], environment: environment)
     }

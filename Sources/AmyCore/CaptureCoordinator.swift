@@ -257,13 +257,15 @@ public final class CaptureCoordinator: @unchecked Sendable {
     private let harnessRunner: HarnessRunner
     private let docFetcher: DocFetchHandler
     private let homeDirectory: String
+    private let environment: [String: String]
 
     public init(
         settingsStore: AmySettingsStore = AmySettingsStore(),
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         harnessRunner: HarnessRunner = HarnessRunner(),
         docFetcher: @escaping DocFetchHandler = CaptureCoordinator.defaultDocFetch,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.settingsProvider = { settingsStore.load() }
         self.kabanClientFactory = { settings in
@@ -284,6 +286,7 @@ public final class CaptureCoordinator: @unchecked Sendable {
         self.harnessRunner = harnessRunner
         self.docFetcher = docFetcher
         self.homeDirectory = homeDirectory
+        self.environment = environment
     }
 
     public init(
@@ -293,7 +296,8 @@ public final class CaptureCoordinator: @unchecked Sendable {
         agentTokenProvider: @escaping @Sendable () -> String?,
         harnessRunner: HarnessRunner = HarnessRunner(),
         docFetcher: @escaping DocFetchHandler = CaptureCoordinator.defaultDocFetch,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.settingsProvider = settingsProvider
         self.kabanClientFactory = kabanClientFactory
@@ -302,6 +306,7 @@ public final class CaptureCoordinator: @unchecked Sendable {
         self.harnessRunner = harnessRunner
         self.docFetcher = docFetcher
         self.homeDirectory = homeDirectory
+        self.environment = environment
     }
 
     /// Runs full background capture flow and lands the card on Kaban (`up-next` if urgent, `backlog` otherwise).
@@ -584,7 +589,10 @@ public final class CaptureCoordinator: @unchecked Sendable {
             return (baseFallbackTitle, fallbackSummary, false)
         }
 
-        let searchPaths = settings.discoveredSkillSearchPaths(homeDirectory: homeDirectory)
+        let searchPaths = settings.discoveredSkillSearchPaths(
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
         let loadedSkill = RitualCatalog.loadSkill(named: "amy-capture", searchPaths: searchPaths)
         let systemPrompt = loadedSkill?.content ?? Self.fallbackCaptureSystemPrompt
 
